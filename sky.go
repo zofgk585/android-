@@ -215,7 +215,9 @@ func skyStartCarrier(ctx context.Context, nodeFile, corePath string) (func(), st
 	b.WriteString("  proxy-server-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n    - 8.8.8.8\n")
 	b.WriteString("proxies:\n")
 	writeProxySpecs(&b, []ProxySpec{node})
-	fmt.Fprintf(&b, "rules:\n  - MATCH,%q\n", node.Name)
+	// Rule targets are bare names: a quoted name becomes part of the target and
+	// matches nothing, which makes the core refuse the whole config.
+	fmt.Fprintf(&b, "rules:\n  - MATCH,%s\n", node.Name)
 	home, err := appDir()
 	if err != nil {
 		return nil, "", err
@@ -230,6 +232,9 @@ func skyStartCarrier(ctx context.Context, nodeFile, corePath string) (func(), st
 	}
 	cctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(cctx, corePath, "-d", work, "-f", cfgPath)
+	var coreOut strings.Builder
+	cmd.Stdout = &skyTail{b: &coreOut}
+	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, "", fmt.Errorf("启动核心失败: %w", err)
@@ -246,7 +251,7 @@ func skyStartCarrier(ctx context.Context, nodeFile, corePath string) (func(), st
 	}
 	if err := skyWaitPort(ctx, mixed, 15*time.Second, done); err != nil {
 		stop()
-		return nil, "", err
+		return nil, "", fmt.Errorf("%v；核心输出：%s", err, skyLastLines(coreOut.String(), 3))
 	}
 	if !skyQuickCheck(mixed) {
 		stop()
@@ -785,4 +790,30 @@ func skyTrace(mixedPort int) (clientState, error) {
 		return st, errors.New("trace 无 ip 字段")
 	}
 	return st, nil
+}
+
+// skyTail keeps the last few KB a child process printed.
+type skyTail struct {
+	mu sync.Mutex
+	b  *strings.Builder
+}
+
+func (t *skyTail) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b.Write(p)
+	if t.b.Len() > 8192 {
+		s := t.b.String()
+		t.b.Reset()
+		t.b.WriteString(s[len(s)-4096:])
+	}
+	return len(p), nil
+}
+
+func skyLastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " | ")
 }

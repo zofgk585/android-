@@ -161,6 +161,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectNode(subId: String, node: String) = update { it.copy(mode = "sub", subId = subId, nodeName = node) }
+    fun pickNodeOnly(subId: String, node: String) = update { it.copy(subId = subId, nodeName = node) }
     fun selectEndpoint(ep: String) = update { it.copy(mode = "warp", endpoint = ep) }
 
     // ---- Session ----
@@ -204,6 +205,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val i = Intent(ctx(), SkyVpnService::class.java)
             .setAction(SkyVpnService.ACTION_START)
             .putExtra(SkyVpnService.EXTRA_SPEC, spec.toString())
+        VpnState.log("连接方式：" + if (_settings.value.mode == "sub") "订阅节点" else "WARP（${protoLabel(_settings.value.proto)}）")
         ContextCompat.startForegroundService(ctx(), i)
         return ""
     }

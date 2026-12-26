@@ -141,6 +141,17 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
             }
         }
 
+        // Explicit connection mode: WARP endpoints or a subscription node. Only the
+        // user changes it; registering through a node never switches it.
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("连接方式", color = cs.onSurfaceVariant, fontSize = 13.sp)
+                Spacer(Modifier.size(4.dp))
+                Pill("WARP", settings.mode == "warp", { if (!active) vm.update { it.copy(mode = "warp") } })
+                Pill("订阅节点", settings.mode == "sub", { if (!active) vm.update { it.copy(mode = "sub") } })
+            }
+        }
+
         // Current node — tap to choose (only when disconnected; Sky never switches by itself).
         item {
             val label: String
