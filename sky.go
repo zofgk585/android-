@@ -91,6 +91,9 @@ type skySpec struct {
 	// WarpV6 carries IPv6 through WARP (dual-stack). Off: IPv6 destinations are
 	// refused at once so apps fall back to IPv4 instead of leaking or hanging.
 	WarpV6 bool `json:"warp_v6"`
+	// VPNGate, when set in WARP mode, is the one relay the user pinned as the
+	// final exit (WARP -> VPN Gate). Never replaced automatically.
+	VPNGate *vpnGateNode `json:"vpngate,omitempty"`
 }
 
 func runSky(args []string) int {
@@ -118,6 +121,8 @@ func runSky(args []string) int {
 		return skySubFetch(ctx, rest)
 	case "ping":
 		return skyPing(ctx, rest)
+	case "vpngate":
+		return skyVPNGate(ctx, rest)
 	case "run":
 		return skyRun(ctx, rest)
 	}
@@ -453,7 +458,7 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 	if sp.MTU > 0 {
 		o.mtu = sp.MTU
 	}
-	if sp.Mode != "sub" && sp.WarpV6 {
+	if sp.Mode != "sub" && sp.WarpV6 && sp.VPNGate == nil {
 		o.family = famBoth
 	} else {
 		o.family = famV4
@@ -500,6 +505,14 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 			return nil, o, fmt.Errorf("端点 %s 不在扫描结果中，请重新扫描", sp.Endpoint)
 		}
 		skyEndpointMeta = ce
+		if sp.VPNGate != nil {
+			if sp.VPNGate.Profile == "" {
+				return nil, o, errors.New("VPN Gate 节点缺少配置，请刷新列表后重新选择")
+			}
+			o.openvpnMode = true
+			o.openvpnNode = sp.VPNGate
+			o.openvpnNodePin = sp.VPNGate.id()
+		}
 		cfg, err := renderClientConfig(o, ce, mustParseProto(proto))
 		return cfg, o, err
 	}
@@ -637,6 +650,9 @@ func skyRun(ctx context.Context, args []string) int {
 	label := sp.Endpoint
 	if sp.Mode == "sub" {
 		label = sp.Node.Name
+	} else if sp.VPNGate != nil {
+		label = sp.Endpoint + " → VPN Gate " + sp.VPNGate.CountryShort + " " + sp.VPNGate.IP
+		st.Country = sp.VPNGate.CountryShort
 	}
 	baseIP := st.ExitIP
 	if st.Country == "" {
@@ -645,7 +661,7 @@ func skyRun(ctx context.Context, args []string) int {
 	if st.Colo == "" {
 		st.Colo = skyEndpointMeta.Colo
 	}
-	if sp.Mode != "sub" && skyEndpointMeta.NodeISO != "" {
+	if sp.Mode != "sub" && sp.VPNGate == nil && skyEndpointMeta.NodeISO != "" {
 		st.Country = skyEndpointMeta.NodeISO
 	}
 	if sp.Mode == "sub" && st.Country == "" {
@@ -856,4 +872,48 @@ func (l *skyLogLimiter) allow(string) bool {
 	}
 	l.dropped++
 	return false
+}
+
+// skyVPNGate lists VPN Gate relays. It only lists: choosing one is the user's.
+func skyVPNGate(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("vpngate", flag.ContinueOnError)
+	proto := fs.String("p", protoAWG, "")
+	refresh := fs.Bool("refresh", false, "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	o, err := skyOptions(*proto)
+	if err != nil {
+		return skyFail(err)
+	}
+	var results []cachedEndpoint
+	if cs, ok := cachedScanFor(scanKeyFor(o), scanFamilyV6()); ok {
+		results = cs.Results
+		// The WARP fallback fetch needs the device identity loaded.
+		if err := ensureAccount(ctx, o); err != nil {
+			results = nil
+		}
+	}
+	nodes, err := vpnGateNodesFor(ctx, results, mustParseProto(*proto), *refresh)
+	if err != nil {
+		return skyFail(fmt.Errorf("获取 VPN Gate 列表失败：%w", err))
+	}
+	mctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	measureVPNGateLatency(mctx, nodes)
+	cancel()
+	type row struct {
+		vpnGateNode
+		ID        string `json:"id"`
+		Transport string `json:"transport"`
+		Latency   int64  `json:"latency_ms"`
+	}
+	out := make([]row, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Profile == "" {
+			continue
+		}
+		out = append(out, row{vpnGateNode: n, ID: n.id(), Transport: n.transport(), Latency: n.LatencyMS})
+	}
+	skyEmit("vpngate", map[string]any{"nodes": out, "count": len(out)})
+	return 0
 }

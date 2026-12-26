@@ -60,6 +60,7 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
     val settings by vm.settings.collectAsStateWithLifecycle()
     val subs by vm.subs.collectAsStateWithLifecycle()
     val alerts by VpnState.alerts.collectAsStateWithLifecycle()
+    val pin by vm.vpngatePin.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
 
     val active = s.phase != Phase.IDLE
@@ -161,7 +162,8 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
                 label = node?.name ?: "未选择订阅节点"
                 flag = flagOf(node?.cc ?: "")
             } else {
-                label = if (settings.endpoint.isEmpty()) "未选择 WARP 端点" else settings.endpoint
+                label = (if (settings.endpoint.isEmpty()) "未选择 WARP 端点" else settings.endpoint) +
+                    (pin?.let { "\n→ VPN Gate ${it.optString("country_short")} ${it.optString("ip")}" } ?: "")
                 flag = "☁️"
             }
             GlassCard(onClick = if (!active) openNodes else null) {

@@ -129,6 +129,22 @@ class Prefs(context: Context) {
         sp.edit().putString("subs", JSONArray().apply { list.forEach { put(it.toJson()) } }.toString()).apply()
     }
 
+    fun loadVPNGate(): List<JSONObject> {
+        val arr = runCatching { JSONArray(sp.getString("vpngate_nodes", "[]")) }.getOrDefault(JSONArray())
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+
+    fun saveVPNGate(list: List<JSONObject>) {
+        sp.edit().putString("vpngate_nodes", JSONArray().apply { list.forEach { put(it) } }.toString()).apply()
+    }
+
+    /** The relay the user pinned as WARP's exit, or null for Cloudflare's own exit. */
+    fun loadVPNGatePin(): JSONObject? = sp.getString("vpngate_pin", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    fun saveVPNGatePin(o: JSONObject?) {
+        sp.edit().apply { if (o == null) remove("vpngate_pin") else putString("vpngate_pin", o.toString()) }.apply()
+    }
+
     fun loadEndpoints(proto: String): List<Endpoint> {
         val arr = runCatching { JSONArray(sp.getString("ep_$proto", "[]")) }.getOrDefault(JSONArray())
         return (0 until arr.length()).map { Endpoint.from(arr.getJSONObject(it)) }

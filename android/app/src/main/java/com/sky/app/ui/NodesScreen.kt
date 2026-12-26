@@ -67,7 +67,12 @@ fun NodesScreen(vm: MainViewModel, pad: PaddingValues) {
                 Pill("订阅", section == 1, { section = 1 })
             }
         }
-        if (section == 0) warpSection(vm, locked) else subSection(vm, locked)
+        if (section == 0) {
+            warpSection(vm, locked)
+            vpngateSection(vm, locked)
+        } else {
+            subSection(vm, locked)
+        }
     }
 }
 
@@ -124,6 +129,76 @@ private fun androidx.compose.foundation.lazy.LazyListScope.warpSection(vm: MainV
                                 )
                             }
                             if (sel) Icon(Icons.Rounded.CheckCircle, null, tint = cs.primary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: MainViewModel, locked: Boolean) {
+    item {
+        val pin by vm.vpngatePin.collectAsStateWithLifecycle()
+        val list by vm.vpngate.collectAsStateWithLifecycle()
+        val cs = MaterialTheme.colorScheme
+        SectionTitle("WARP 出口（锁定，不会自动更换）")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("Cloudflare 直出", pin == null, { if (!locked) vm.pinVPNGate(null) })
+            Pill("VPN Gate 中继", pin != null, { if (!locked && list.isEmpty()) vm.fetchVPNGate(false) })
+            Pill("刷新列表", false, { if (!locked) vm.fetchVPNGate(true) })
+        }
+        Text(
+            "选中中继后流量走 WARP → 该中继，出口 IP 就是中继的 IP。中继失效只会提醒或断开，不会换成别的中继。",
+            color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+        )
+        if (pin != null) {
+            Spacer(Modifier.height(8.dp))
+            GlassCard(padding = 14.dp) {
+                Text("当前出口", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                Text(
+                    "${flagOf(pin!!.optString("country_short"))} ${pin!!.optString("ip")}:${pin!!.optInt("port")} · ${pin!!.optString("transport").uppercase()}",
+                    color = cs.onSurface, fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        if (list.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            GlassCard(padding = 10.dp) {
+                list.take(60).forEach { n ->
+                    val id = n.optString("id")
+                    val sel = pin?.optString("id") == id
+                    val ms = n.optLong("latency_ms")
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (sel) cs.primary.copy(alpha = 0.14f) else Color.Transparent)
+                            .clickable { if (!locked) vm.pinVPNGate(n) }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(flagOf(n.optString("country_short")), fontSize = 18.sp)
+                        Spacer(Modifier.size(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("${n.optString("ip")}:${n.optInt("port")}", color = cs.onSurface)
+                            Text(
+                                "${n.optString("country_long")} · ${n.optString("transport").uppercase()} · ${n.optString("class")}",
+                                color = cs.onSurfaceVariant, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            if (ms > 0) "$ms ms" else "—", fontSize = 12.sp,
+                            color = when {
+                                ms <= 0 -> cs.onSurfaceVariant
+                                ms < 200 -> Color(0xFF34C759)
+                                ms < 500 -> Color(0xFFFF9F0A)
+                                else -> cs.error
+                            },
+                        )
+                        if (sel) {
+                            Spacer(Modifier.size(6.dp))
+                            Icon(Icons.Rounded.CheckCircle, null, tint = cs.primary)
                         }
                     }
                 }

@@ -31,6 +31,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _pings = MutableStateFlow<Map<String, Long>>(emptyMap())
     val pings: StateFlow<Map<String, Long>> = _pings.asStateFlow()
 
+    private val _vpngate = MutableStateFlow(prefs.loadVPNGate())
+    val vpngate: StateFlow<List<JSONObject>> = _vpngate.asStateFlow()
+
+    private val _vpngatePin = MutableStateFlow(prefs.loadVPNGatePin())
+    val vpngatePin: StateFlow<JSONObject?> = _vpngatePin.asStateFlow()
+
     private val _busy = MutableStateFlow("")
     val busy: StateFlow<String> = _busy.asStateFlow()
 
@@ -100,6 +106,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _toast.value = if (r.optString("event") == "registered") "WARP 账号已就绪，可以扫描端点了"
             else "注册失败：" + r.optString("msg").take(120) + if (!viaNode) "。可改用订阅节点注册" else ""
         }
+    }
+
+    // ---- VPN Gate exit ----
+
+    fun fetchVPNGate(refresh: Boolean) {
+        if (_busy.value.isNotEmpty()) return
+        val proto = _settings.value.proto
+        viewModelScope.launch {
+            _busy.value = "正在获取 VPN Gate 中继列表…"
+            val args = mutableListOf("vpngate", "-p", proto)
+            if (refresh) args += "-refresh"
+            val r = Engine.call(ctx(), *args.toTypedArray()) { VpnState.log(it) }
+            _busy.value = ""
+            if (r.optString("event") != "vpngate") {
+                _toast.value = r.optString("msg").ifEmpty { "获取失败" }
+                return@launch
+            }
+            val arr = r.optJSONArray("nodes") ?: JSONArray()
+            val list = (0 until arr.length()).map { arr.getJSONObject(it) }
+                .sortedWith(compareBy({ if (it.optLong("latency_ms") > 0) 0 else 1 }, { it.optLong("latency_ms") }))
+            prefs.saveVPNGate(list)
+            _vpngate.value = list
+            _toast.value = "共 ${list.size} 个中继，请手动选择"
+        }
+    }
+
+    /** Pins one relay as the exit (null = Cloudflare's own exit). Never changed automatically. */
+    fun pinVPNGate(node: JSONObject?) {
+        prefs.saveVPNGatePin(node)
+        _vpngatePin.value = node
+        if (node != null) update { it.copy(mode = "warp") }
     }
 
     // ---- Subscriptions ----
@@ -196,6 +233,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             if (s.endpoint.isBlank()) return null to "请先在「节点」页扫描并选择一个 WARP 端点"
             spec.put("proto", s.proto).put("endpoint", s.endpoint).put("label", "${protoLabel(s.proto)} · ${s.endpoint}")
+            _vpngatePin.value?.let { pin ->
+                spec.put("vpngate", pin)
+                spec.put("label", "${protoLabel(s.proto)} · ${s.endpoint} → ${pin.optString("country_short")} ${pin.optString("ip")}")
+            }
         }
         return spec to ""
     }
