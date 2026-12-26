@@ -185,6 +185,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .put("mtu", 1280)
             .put("mixed_port", 17890)
             .put("api_port", 17891)
+            .put("warp_v6", s.warpV6)
         if (s.dns.isNotBlank()) spec.put("dns", s.dns)
         if (s.mode == "sub") {
             val sub = _subs.value.firstOrNull { it.id == s.subId }

@@ -80,6 +80,7 @@ data class Settings(
     val dns: String = "",
     val userAgent: String = "clash.meta",
     val noticeAccepted: Boolean = false,
+    val warpV6: Boolean = false,           // carry IPv6 through WARP; off = refuse IPv6
 )
 
 class Prefs(context: Context) {
@@ -102,6 +103,7 @@ class Prefs(context: Context) {
         dns = sp.getString("dns", "")!!,
         userAgent = sp.getString("userAgent", "clash.meta")!!,
         noticeAccepted = sp.getBoolean("noticeAccepted", false),
+        warpV6 = sp.getBoolean("warpV6", false),
     )
 
     fun save(s: Settings) {
@@ -114,6 +116,7 @@ class Prefs(context: Context) {
             .putInt("checkInterval", s.checkInterval).putInt("ipInterval", s.ipInterval)
             .putInt("failLimit", s.failLimit).putString("dns", s.dns)
             .putString("userAgent", s.userAgent).putBoolean("noticeAccepted", s.noticeAccepted)
+            .putBoolean("warpV6", s.warpV6)
             .apply()
     }
 

@@ -88,6 +88,9 @@ type skySpec struct {
 	CorePath       string `json:"core_path"`
 	FDSocket       string `json:"fd_socket"` // abstract unix socket the app serves the TUN fd on
 	NoTun          bool   `json:"no_tun"`    // test mode: mixed port only
+	// WarpV6 carries IPv6 through WARP (dual-stack). Off: IPv6 destinations are
+	// refused at once so apps fall back to IPv4 instead of leaking or hanging.
+	WarpV6 bool `json:"warp_v6"`
 }
 
 func runSky(args []string) int {
@@ -450,6 +453,11 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 	if sp.MTU > 0 {
 		o.mtu = sp.MTU
 	}
+	if sp.Mode != "sub" && sp.WarpV6 {
+		o.family = famBoth
+	} else {
+		o.family = famV4
+	}
 	o.mixedPort = sp.MixedPort
 	o.apiPort = sp.APIPort
 	if o.mixedPort == 0 {
@@ -530,6 +538,11 @@ func skyRun(ctx context.Context, args []string) int {
 	if err != nil {
 		return skyFail(err)
 	}
+	if o.family != famBoth {
+		// The VpnService captures IPv6 too (so it cannot leak around the
+		// tunnel); refuse it immediately so apps fall back to IPv4.
+		cfg = []byte(strings.Replace(string(cfg), "\nrules:\n", "\nrules:\n  - IP-CIDR6,::/0,REJECT,no-resolve\n", 1))
+	}
 	home, err := appDir()
 	if err != nil {
 		return skyFail(err)
@@ -570,6 +583,7 @@ func skyRun(ctx context.Context, args []string) int {
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		lim := &skyLogLimiter{}
 		for sc.Scan() {
 			line := sc.Text()
 			if strings.Contains(line, "Start TUN listening error") {
@@ -579,7 +593,9 @@ func skyRun(ctx context.Context, args []string) int {
 				}
 			}
 			if strings.Contains(line, "level=error") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=warn") {
-				skyEmit("core_log", map[string]any{"msg": line})
+				if lim.allow(line) {
+					skyEmit("core_log", map[string]any{"msg": line})
+				}
 			}
 		}
 		coreDone <- cmd.Wait()
@@ -816,4 +832,28 @@ func skyLastLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, " | ")
+}
+
+// skyLogLimiter keeps a flood of near-identical core warnings (one per retried
+// connection) from drowning the log: at most 6 lines per 10 s, and a summary of
+// how many were dropped.
+type skyLogLimiter struct {
+	windowStart time.Time
+	n, dropped  int
+}
+
+func (l *skyLogLimiter) allow(string) bool {
+	now := time.Now()
+	if now.Sub(l.windowStart) > 10*time.Second {
+		if l.dropped > 0 {
+			skyEmit("core_log", map[string]any{"msg": fmt.Sprintf("（省略了 %d 条相似的核心日志）", l.dropped)})
+		}
+		l.windowStart, l.n, l.dropped = now, 0, 0
+	}
+	if l.n < 6 {
+		l.n++
+		return true
+	}
+	l.dropped++
+	return false
 }

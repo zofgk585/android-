@@ -110,6 +110,13 @@ fun SettingsScreen(vm: MainViewModel, pad: PaddingValues) {
                     Pill("全局", s.proxyMode == "global", { vm.update { it.copy(proxyMode = "global") } })
                     Pill("绕过大陆", s.proxyMode == "bypass", { vm.update { it.copy(proxyMode = "bypass") } })
                 }
+                Text("IPv6", color = cs.onSurface, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 10.dp))
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("拦截（推荐）", !s.warpV6, { vm.update { it.copy(warpV6 = false) } })
+                    Pill("经 WARP 传输", s.warpV6, { vm.update { it.copy(warpV6 = true) } })
+                }
+                Text("拦截：IPv6 连接会被立即拒绝，应用自动改用 IPv4，不会绕过 VPN 泄露。订阅节点模式始终拦截。", color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                 Text("「绕过大陆」需要 geo 数据，初版若缺失会按全局处理。", color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                 Divider()
                 var dns by remember { mutableStateOf(s.dns) }
