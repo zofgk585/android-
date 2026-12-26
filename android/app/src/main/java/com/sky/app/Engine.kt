@@ -1,6 +1,8 @@
 package com.sky.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -20,10 +22,32 @@ object Engine {
         pb.environment()["WARP_CLIENT_HOME"] = home(ctx).absolutePath
         pb.environment()["HOME"] = home(ctx).absolutePath
         pb.environment()["TMPDIR"] = ctx.cacheDir.absolutePath
+        pb.environment()["SKY_DNS"] = systemDns(ctx)
         pb.directory(home(ctx))
         pb.redirectErrorStream(false)
         return pb.start()
     }
+
+    /**
+     * DNS servers of the underlying (non-VPN) networks. The engine is excluded
+     * from Sky's own VPN, so it must resolve through the real network.
+     */
+    fun systemDns(ctx: Context): String = runCatching {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val nets = buildList {
+            cm.activeNetwork?.let { add(it) }
+            @Suppress("DEPRECATION")
+            addAll(cm.allNetworks)
+        }.distinct()
+        nets.filter { n ->
+            val caps = cm.getNetworkCapabilities(n)
+            caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }.flatMap { n -> cm.getLinkProperties(n)?.dnsServers.orEmpty() }
+            .mapNotNull { it.hostAddress }
+            .distinct()
+            .joinToString(",")
+    }.getOrDefault("")
 
     /**
      * Runs a short command and returns the last event other than "log", or an

@@ -71,14 +71,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun register(fresh: Boolean) {
+    /** The subscription node the user picked, if any (used to register WARP through it). */
+    fun selectedNode(): Node? {
+        val s = _settings.value
+        return _subs.value.firstOrNull { it.id == s.subId }?.nodes?.firstOrNull { it.name == s.nodeName }
+    }
+
+    fun register(fresh: Boolean, viaNode: Boolean = false) {
         if (_busy.value.isNotEmpty()) return
         viewModelScope.launch {
-            _busy.value = if (fresh) "正在注册新 WARP 账号…" else "正在注册 WARP 账号…"
-            val r = if (fresh) Engine.call(ctx(), "register", "-fresh") { VpnState.log(it) }
-            else Engine.call(ctx(), "register") { VpnState.log(it) }
+            val args = mutableListOf("register")
+            if (fresh) args += "-fresh"
+            if (viaNode) {
+                val node = selectedNode()
+                if (node == null) {
+                    _toast.value = "请先在「订阅」里选择一个能用的节点"
+                    return@launch
+                }
+                val f = File(ctx().cacheDir, "carrier-node.json")
+                withContext(Dispatchers.IO) { f.writeText(node.raw.toString()) }
+                args += listOf("-via-node", f.absolutePath, "-core", Engine.coreBin(ctx()))
+                _busy.value = "正在通过节点「${node.name}」注册 WARP 账号…"
+            } else {
+                _busy.value = "正在注册 WARP 账号…"
+            }
+            val r = Engine.call(ctx(), *args.toTypedArray()) { VpnState.log(it) }
             _busy.value = ""
-            _toast.value = if (r.optString("event") == "registered") "WARP 账号已就绪" else "注册失败：" + r.optString("msg")
+            _toast.value = if (r.optString("event") == "registered") "WARP 账号已就绪，可以扫描端点了"
+            else "注册失败：" + r.optString("msg").take(120) + if (!viaNode) "。可改用订阅节点注册" else ""
         }
     }
 

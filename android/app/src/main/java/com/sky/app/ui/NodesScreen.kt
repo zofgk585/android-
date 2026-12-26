@@ -89,7 +89,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.warpSection(vm: MainV
                     Text("扫描端点", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
                 }
             }
-            GlassCard(Modifier.weight(1f), onClick = { if (!locked) vm.register(false) }, padding = 14.dp) {
+            var showReg by remember { mutableStateOf(false) }
+            if (showReg) RegisterDialog(vm) { showReg = false }
+            GlassCard(Modifier.weight(1f), onClick = { if (!locked) showReg = true }, padding = 14.dp) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.size(8.dp))
@@ -234,5 +236,28 @@ private fun AddSubDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit)
         },
         confirmButton = { TextButton(enabled = url.isNotBlank(), onClick = { onAdd(name, url) }) { Text("导入") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun RegisterDialog(vm: MainViewModel, onDismiss: () -> Unit) {
+    val node = vm.selectedNode()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("注册 WARP 账号") },
+        text = {
+            Text(
+                "大陆网络通常无法直连 Cloudflare 注册接口。\n\n" +
+                    "• 直接注册：网络能访问 Cloudflare 时使用\n" +
+                    "• 通过订阅节点注册：临时借用你选中的订阅节点完成注册，只用这一次，之后扫描和连接 WARP 不再需要它\n\n" +
+                    (if (node != null) "当前选中的节点：${node.name}" else "你还没有选中订阅节点，先到「订阅」里导入并点选一个。"),
+            )
+        },
+        confirmButton = {
+            TextButton(enabled = node != null, onClick = { onDismiss(); vm.register(false, viaNode = true) }) { Text("通过订阅节点注册") }
+        },
+        dismissButton = {
+            TextButton(onClick = { onDismiss(); vm.register(false) }) { Text("直接注册") }
+        },
     )
 }

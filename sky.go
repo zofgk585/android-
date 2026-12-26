@@ -152,6 +152,8 @@ func skyOptions(proto string) (options, error) {
 func skyRegister(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("register", flag.ContinueOnError)
 	fresh := fs.Bool("fresh", false, "")
+	viaNode := fs.String("via-node", "", "")
+	corePath := fs.String("core", "", "")
 	if err := fs.Parse(args); err != nil {
 		return skyFail(err)
 	}
@@ -160,11 +162,94 @@ func skyRegister(ctx context.Context, args []string) int {
 		return skyFail(err)
 	}
 	o.freshAccount = *fresh
+	if *viaNode != "" {
+		// Register through one of the user's own subscription nodes: on a
+		// network where the Cloudflare API and the relay are both blocked this
+		// is the only way to get a first account.
+		stop, proxyURL, err := skyStartCarrier(ctx, *viaNode, *corePath)
+		if err != nil {
+			return skyFail(err)
+		}
+		defer stop()
+		o.proxy = proxyURL
+		o.relay = relayOff
+		skyLog("通过订阅节点注册 WARP 账号…")
+	}
 	if err := ensureAccount(ctx, o); err != nil {
 		return skyFail(err)
 	}
 	skyEmit("registered", nil)
 	return 0
+}
+
+// skyStartCarrier starts a throwaway mihomo that routes everything through one
+// node, and returns its local HTTP proxy URL.
+func skyStartCarrier(ctx context.Context, nodeFile, corePath string) (func(), string, error) {
+	data, err := os.ReadFile(nodeFile)
+	if err != nil {
+		return nil, "", err
+	}
+	var node ProxySpec
+	if err := json.Unmarshal(data, &node); err != nil {
+		return nil, "", err
+	}
+	if node.Name == "" || corePath == "" {
+		return nil, "", errors.New("缺少节点或核心路径")
+	}
+	mixed, err := freeTCPPort()
+	if err != nil {
+		return nil, "", err
+	}
+	api, err := freeTCPPort()
+	if err != nil {
+		return nil, "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\n", mixed)
+	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", api)
+	b.WriteString("mode: rule\nlog-level: warning\nipv6: false\n")
+	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n")
+	b.WriteString("  proxy-server-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n    - 8.8.8.8\n")
+	b.WriteString("proxies:\n")
+	writeProxySpecs(&b, []ProxySpec{node})
+	fmt.Fprintf(&b, "rules:\n  - MATCH,%q\n", node.Name)
+	home, err := appDir()
+	if err != nil {
+		return nil, "", err
+	}
+	work := filepath.Join(home, "sky-carrier")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		return nil, "", err
+	}
+	cfgPath := filepath.Join(work, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
+		return nil, "", err
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(cctx, corePath, "-d", work, "-f", cfgPath)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, "", fmt.Errorf("启动核心失败: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	stop := func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			cancel()
+		}
+	}
+	if err := skyWaitPort(ctx, mixed, 15*time.Second, done); err != nil {
+		stop()
+		return nil, "", err
+	}
+	if !skyQuickCheck(mixed) {
+		stop()
+		return nil, "", fmt.Errorf("节点 %s 无法连通，换一个节点再试", node.Name)
+	}
+	return stop, fmt.Sprintf("http://127.0.0.1:%d", mixed), nil
 }
 
 func skyEndpointJSON(list []cachedEndpoint) []map[string]any {
