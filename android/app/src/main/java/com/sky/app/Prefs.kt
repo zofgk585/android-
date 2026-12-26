@@ -1,0 +1,136 @@
+package com.sky.app
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** A node from a subscription: the engine's ProxySpec kept as raw JSON. */
+data class Node(val name: String, val type: String, val cc: String, val raw: JSONObject) {
+    val server: String get() = raw.optJSONObject("Fields")?.optString("server") ?: ""
+    val port: String get() = raw.optJSONObject("Fields")?.opt("port")?.toString() ?: ""
+
+    companion object {
+        fun from(o: JSONObject) = Node(
+            name = o.optString("Name"),
+            type = o.optString("Type"),
+            cc = o.optString("cc"),
+            raw = o,
+        )
+    }
+}
+
+data class Subscription(
+    val id: String,
+    val name: String,
+    val url: String,
+    val nodes: List<Node>,
+    val updatedAt: Long,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id); put("name", name); put("url", url); put("updatedAt", updatedAt)
+        put("nodes", JSONArray().apply { nodes.forEach { put(it.raw) } })
+    }
+
+    companion object {
+        fun from(o: JSONObject): Subscription {
+            val arr = o.optJSONArray("nodes") ?: JSONArray()
+            val nodes = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }
+            return Subscription(o.optString("id"), o.optString("name"), o.optString("url"), nodes, o.optLong("updatedAt"))
+        }
+    }
+}
+
+data class Endpoint(
+    val endpoint: String,
+    val country: String,
+    val colo: String,
+    val city: String,
+    val pingMs: Long,
+    val speed: Double,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("endpoint", endpoint); put("country", country); put("colo", colo); put("city", city)
+        put("ping_ms", pingMs); put("speed", speed)
+    }
+
+    companion object {
+        fun from(o: JSONObject) = Endpoint(
+            o.optString("endpoint"), o.optString("country"), o.optString("colo"),
+            o.optString("city"), o.optLong("ping_ms"), o.optDouble("speed", 0.0),
+        )
+    }
+}
+
+/** User preferences. Every field is a plain value so Compose can diff it. */
+data class Settings(
+    val theme: String = "system",          // system | light | dark
+    val glass: Boolean = true,             // liquid glass on/off
+    val mode: String = "warp",             // warp | sub
+    val proto: String = "awg",             // awg | wg | masque | masque-h2
+    val endpoint: String = "",             // the WARP endpoint the user picked
+    val subId: String = "",
+    val nodeName: String = "",             // the subscription node the user picked
+    val proxyMode: String = "global",      // global | bypass
+    val failAction: String = "notify",     // notify | disconnect
+    val ipChangeAction: String = "notify", // notify | disconnect
+    val checkInterval: Int = 10,
+    val ipInterval: Int = 30,
+    val failLimit: Int = 3,
+    val dns: String = "",
+    val userAgent: String = "clash.meta",
+    val noticeAccepted: Boolean = false,
+)
+
+class Prefs(context: Context) {
+    private val sp = context.getSharedPreferences("sky", Context.MODE_PRIVATE)
+
+    fun load(): Settings = Settings(
+        theme = sp.getString("theme", "system")!!,
+        glass = sp.getBoolean("glass", true),
+        mode = sp.getString("mode", "warp")!!,
+        proto = sp.getString("proto", "awg")!!,
+        endpoint = sp.getString("endpoint", "")!!,
+        subId = sp.getString("subId", "")!!,
+        nodeName = sp.getString("nodeName", "")!!,
+        proxyMode = sp.getString("proxyMode", "global")!!,
+        failAction = sp.getString("failAction", "notify")!!,
+        ipChangeAction = sp.getString("ipChangeAction", "notify")!!,
+        checkInterval = sp.getInt("checkInterval", 10),
+        ipInterval = sp.getInt("ipInterval", 30),
+        failLimit = sp.getInt("failLimit", 3),
+        dns = sp.getString("dns", "")!!,
+        userAgent = sp.getString("userAgent", "clash.meta")!!,
+        noticeAccepted = sp.getBoolean("noticeAccepted", false),
+    )
+
+    fun save(s: Settings) {
+        sp.edit()
+            .putString("theme", s.theme).putBoolean("glass", s.glass)
+            .putString("mode", s.mode).putString("proto", s.proto)
+            .putString("endpoint", s.endpoint).putString("subId", s.subId)
+            .putString("nodeName", s.nodeName).putString("proxyMode", s.proxyMode)
+            .putString("failAction", s.failAction).putString("ipChangeAction", s.ipChangeAction)
+            .putInt("checkInterval", s.checkInterval).putInt("ipInterval", s.ipInterval)
+            .putInt("failLimit", s.failLimit).putString("dns", s.dns)
+            .putString("userAgent", s.userAgent).putBoolean("noticeAccepted", s.noticeAccepted)
+            .apply()
+    }
+
+    fun loadSubs(): List<Subscription> {
+        val arr = runCatching { JSONArray(sp.getString("subs", "[]")) }.getOrDefault(JSONArray())
+        return (0 until arr.length()).map { Subscription.from(arr.getJSONObject(it)) }
+    }
+
+    fun saveSubs(list: List<Subscription>) {
+        sp.edit().putString("subs", JSONArray().apply { list.forEach { put(it.toJson()) } }.toString()).apply()
+    }
+
+    fun loadEndpoints(proto: String): List<Endpoint> {
+        val arr = runCatching { JSONArray(sp.getString("ep_$proto", "[]")) }.getOrDefault(JSONArray())
+        return (0 until arr.length()).map { Endpoint.from(arr.getJSONObject(it)) }
+    }
+
+    fun saveEndpoints(proto: String, list: List<Endpoint>) {
+        sp.edit().putString("ep_$proto", JSONArray().apply { list.forEach { put(it.toJson()) } }.toString()).apply()
+    }
+}

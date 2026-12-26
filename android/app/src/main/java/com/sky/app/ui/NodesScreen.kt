@@ -1,0 +1,238 @@
+package com.sky.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.sky.app.MainViewModel
+import com.sky.app.Phase
+import com.sky.app.VpnState
+import com.sky.app.flagOf
+import com.sky.app.protoLabel
+
+@Composable
+fun NodesScreen(vm: MainViewModel, pad: PaddingValues) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val session by VpnState.session.collectAsStateWithLifecycle()
+    var section by rememberSaveable { mutableStateOf(if (settings.mode == "sub") 1 else 0) }
+    val locked = session.phase != Phase.IDLE
+
+    LazyColumn(contentPadding = pad, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { ScreenTitle("节点", if (locked) "连接中，断开后才能更换节点" else "手动选择，Sky 不会自动切换") }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Pill("WARP", section == 0, { section = 0 })
+                Pill("订阅", section == 1, { section = 1 })
+            }
+        }
+        if (section == 0) warpSection(vm, locked) else subSection(vm, locked)
+    }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.warpSection(vm: MainViewModel, locked: Boolean) {
+    item {
+        val settings by vm.settings.collectAsStateWithLifecycle()
+        SectionTitle("协议")
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("awg", "wg", "masque", "masque-h2").forEach { p ->
+                Pill(protoLabel(p), settings.proto == p, { if (!locked) vm.update { it.copy(proto = p) } })
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            GlassCard(Modifier.weight(1f), onClick = { if (!locked) vm.scan() }, padding = 14.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Refresh, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.size(8.dp))
+                    Text("扫描端点", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            GlassCard(Modifier.weight(1f), onClick = { if (!locked) vm.register(false) }, padding = 14.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.size(8.dp))
+                    Text("WARP 账号", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        SectionTitle("可用端点（点选锁定）")
+    }
+    item {
+        val eps by vm.endpoints.collectAsStateWithLifecycle()
+        val settings by vm.settings.collectAsStateWithLifecycle()
+        val cs = MaterialTheme.colorScheme
+        if (eps.isEmpty()) {
+            GlassCard { Text("还没有扫描结果。点「扫描端点」，首次会自动注册 WARP 账号。", color = cs.onSurfaceVariant) }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                eps.forEach { e ->
+                    val sel = settings.mode == "warp" && settings.endpoint == e.endpoint
+                    GlassCard(onClick = { if (!locked) vm.selectEndpoint(e.endpoint) }, padding = 14.dp) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(flagOf(e.country), fontSize = 22.sp)
+                            Spacer(Modifier.size(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(e.endpoint, color = cs.onSurface, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    listOf(e.colo, e.city).filter { it.isNotEmpty() }.joinToString(" · ") +
+                                        (if (e.speed > 0) "  ·  %.0f Mbps".format(e.speed) else ""),
+                                    color = cs.onSurfaceVariant, fontSize = 12.sp,
+                                )
+                            }
+                            if (sel) Icon(Icons.Rounded.CheckCircle, null, tint = cs.primary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainViewModel, locked: Boolean) {
+    item {
+        var show by remember { mutableStateOf(false) }
+        Spacer(Modifier.height(6.dp))
+        GlassCard(onClick = { show = true }, padding = 14.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Add, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.size(8.dp))
+                Text("导入订阅 / 节点链接", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+            }
+            Text(
+                "支持 Clash/mihomo 订阅、Base64 订阅，以及 ss / ssr / vmess / vless / trojan / hysteria2 / tuic 链接，可直接粘贴 FlClash 里的订阅地址。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
+            )
+        }
+        if (show) AddSubDialog(onDismiss = { show = false }) { name, url -> show = false; vm.addSubscription(name, url) }
+    }
+    item {
+        val subs by vm.subs.collectAsStateWithLifecycle()
+        val settings by vm.settings.collectAsStateWithLifecycle()
+        val pings by vm.pings.collectAsStateWithLifecycle()
+        val cs = MaterialTheme.colorScheme
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (subs.isEmpty()) {
+                GlassCard { Text("还没有订阅。", color = cs.onSurfaceVariant) }
+            }
+            subs.forEach { sub ->
+                var expanded by rememberSaveable(sub.id) { mutableStateOf(sub.id == settings.subId) }
+                GlassCard(padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { expanded = !expanded }) {
+                            Text(sub.name, color = cs.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text("${sub.nodes.size} 个节点", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                        }
+                        IconButton(onClick = { vm.pingSub(sub.id) }) { Icon(Icons.Rounded.Speed, "测延迟", tint = cs.onSurfaceVariant) }
+                        IconButton(onClick = { vm.refreshSub(sub.id) }) { Icon(Icons.Rounded.Refresh, "更新", tint = cs.onSurfaceVariant) }
+                        IconButton(onClick = { if (!locked || settings.subId != sub.id) vm.deleteSub(sub.id) }) {
+                            Icon(Icons.Rounded.Delete, "删除", tint = cs.onSurfaceVariant)
+                        }
+                    }
+                    if (expanded) {
+                        Spacer(Modifier.height(6.dp))
+                        sub.nodes.forEach { n ->
+                            val sel = settings.mode == "sub" && settings.subId == sub.id && settings.nodeName == n.name
+                            val ms = pings["${sub.id}/${n.name}"]
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (sel) cs.primary.copy(alpha = 0.14f) else Color.Transparent)
+                                    .clickable { if (!locked) vm.selectNode(sub.id, n.name) }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(flagOf(n.cc), fontSize = 18.sp)
+                                Spacer(Modifier.size(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(n.name, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(n.type, color = cs.onSurfaceVariant, fontSize = 11.sp)
+                                }
+                                if (ms != null) {
+                                    Text(
+                                        if (ms < 0) "超时" else "$ms ms",
+                                        fontSize = 12.sp,
+                                        color = when {
+                                            ms < 0 -> cs.error
+                                            ms < 200 -> Color(0xFF34C759)
+                                            ms < 500 -> Color(0xFFFF9F0A)
+                                            else -> cs.error
+                                        },
+                                    )
+                                    Spacer(Modifier.size(8.dp))
+                                }
+                                if (sel) Icon(Icons.Rounded.CheckCircle, null, tint = cs.primary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddSubDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    val clip = LocalClipboardManager.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("导入订阅") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("名称（可选）") }, singleLine = true)
+                OutlinedTextField(
+                    url, { url = it }, label = { Text("订阅地址或节点链接") }, minLines = 2, maxLines = 5,
+                    trailingIcon = {
+                        IconButton(onClick = { clip.getText()?.text?.let { url = it } }) { Icon(Icons.Rounded.ContentPaste, "粘贴") }
+                    },
+                )
+            }
+        },
+        confirmButton = { TextButton(enabled = url.isNotBlank(), onClick = { onAdd(name, url) }) { Text("导入") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}

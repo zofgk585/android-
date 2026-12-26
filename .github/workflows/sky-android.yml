@@ -1,0 +1,79 @@
+name: sky-android
+
+# Builds the Sky Android APK: Go engine (libsky.so) + mihomo core (libmihomo.so)
+# packed as executables into jniLibs, then the Kotlin/Compose app.
+
+on:
+  push:
+    branches: [sky]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MIHOMO_VERSION: v1.19.36
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build engine (android/arm64)
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath \
+            -ldflags "-s -w -X main.version=sky-0.1.${{ github.run_number }}" \
+            -o android/app/src/main/jniLibs/arm64-v8a/libsky.so .
+
+      - name: Fetch mihomo core
+        run: |
+          curl -fsSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-android-arm64-v8-${MIHOMO_VERSION}.gz"
+          gunzip -c mihomo.gz > android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/*.so
+          ls -la android/app/src/main/jniLibs/arm64-v8a
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build APK
+        working-directory: android
+        env:
+          SKY_VERSION_CODE: ${{ github.run_number }}
+          SKY_VERSION_NAME: 0.1.${{ github.run_number }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/*.apk "out/Sky-0.1.${{ github.run_number }}-arm64.apk"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sky-0.1.${{ github.run_number }}-arm64
+          path: out/*.apk
+
+      - name: Publish test release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sky-v0.1.${{ github.run_number }}
+          name: Sky 0.1.${{ github.run_number }}（测试版）
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          body: |
+            Sky 安卓测试版（arm64）。自动构建自分支 sky 的 ${{ github.sha }}。
+            本软件开源免费，仅供学习交流使用，禁止售卖！
+          files: out/*.apk

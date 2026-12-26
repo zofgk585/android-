@@ -79,6 +79,10 @@ type options struct {
 
 	// Client-core settings (connect / disconnect / status).
 	tunMode bool
+	// androidTunFD, when > 0, is the TUN file descriptor an Android VpnService
+	// handed to the core process. mihomo then uses that fd instead of creating
+	// an interface, and leaves routing to the VpnService.
+	androidTunFD int
 	// tunDevice is the Windows adapter name for this session. sing-tun derives
 	// the wintun GUID from it, so it must not repeat after a crashed session.
 	tunDevice string

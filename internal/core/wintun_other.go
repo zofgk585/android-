@@ -5,16 +5,9 @@ package core
 // WintunAdapter mirrors the Windows type so callers compile everywhere. Off
 // Windows the tunnel is a kernel utun/TUN interface that disappears with its
 // file descriptor, so there is nothing to enumerate, adopt or sweep.
-type WintunAdapter struct {
-	InstanceID  string
-	Name        string
-	Started     bool
-	Description string
-}
 
 // Ours always reports false: no adapter can belong to us where no adapter
 // exists.
-func (a WintunAdapter) Ours() bool { return false }
 
 // WintunAdapters has nothing to enumerate off Windows.
 func WintunAdapters() ([]WintunAdapter, error) { return nil, nil }

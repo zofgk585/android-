@@ -1,0 +1,649 @@
+package main
+
+// Sky bridge: the command surface the Android app ("Sky") drives.
+//
+// Every subcommand writes JSON lines to stdout, one object per line, always
+// with an "event" key. Human-readable progress goes to stderr. The app owns all
+// UI and policy; this side owns WARP, subscriptions and the mihomo core.
+//
+// Design rule (user requirement, strict): Sky NEVER switches node or endpoint
+// on its own. A session runs on exactly the node/endpoint the user picked. If
+// it stops working, the bridge reports it (event "unavailable") and, when the
+// app asked for it, tears the session down (event "disconnected"). There is no
+// repair, no rotation, no fallback candidate, no url-test group.
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// subscriptionUA is what subscription fetches identify as. Many providers
+// decide the response format from it; a Clash-family UA gets Clash YAML.
+var subscriptionUA = "warp-client/1.0 (+subscription)"
+
+var skyOutMu sync.Mutex
+
+// skyEndpointMeta is the scanned record of the endpoint a WARP session runs on,
+// used to fill country/colo when the exit probe cannot.
+var skyEndpointMeta cachedEndpoint
+
+func skyEmit(event string, kv map[string]any) {
+	if kv == nil {
+		kv = map[string]any{}
+	}
+	kv["event"] = event
+	kv["ts"] = time.Now().Unix()
+	data, err := json.Marshal(kv)
+	if err != nil {
+		return
+	}
+	skyOutMu.Lock()
+	os.Stdout.Write(append(data, '\n'))
+	skyOutMu.Unlock()
+}
+
+func skyLog(s string) { skyEmit("log", map[string]any{"msg": s}) }
+
+func skyFail(err error) int {
+	skyEmit("error", map[string]any{"msg": err.Error()})
+	return 1
+}
+
+// skySpec is the session the app asks for. It is written by the app to a file
+// and passed with -spec, so node fields never travel on a command line.
+type skySpec struct {
+	Mode      string    `json:"mode"`     // "warp" | "sub"
+	Proto     string    `json:"proto"`    // warp: awg | wg | masque | masque-h2
+	Endpoint  string    `json:"endpoint"` // warp: the endpoint the user picked
+	Node      ProxySpec `json:"node"`     // sub: the node the user picked
+	ProxyMode string    `json:"proxy_mode"`
+	DNS       string    `json:"dns"`
+	MTU       int       `json:"mtu"`
+	MixedPort int       `json:"mixed_port"`
+	APIPort   int       `json:"api_port"`
+	// FailAction: "notify" keeps the session up and only reports; "disconnect"
+	// tears it down after FailLimit consecutive failed checks.
+	FailAction    string `json:"fail_action"`
+	FailLimit     int    `json:"fail_limit"`
+	CheckInterval int    `json:"check_interval"` // seconds between data-plane checks
+	IPInterval    int    `json:"ip_interval"`    // seconds between exit-IP checks
+	// IPChangeAction: "notify" or "disconnect" when the exit IP moves.
+	IPChangeAction string `json:"ip_change_action"`
+	CorePath       string `json:"core_path"`
+	FDSocket       string `json:"fd_socket"` // abstract unix socket the app serves the TUN fd on
+	NoTun          bool   `json:"no_tun"`    // test mode: mixed port only
+}
+
+func runSky(args []string) int {
+	connectStage = func(s string) { skyLog(s) }
+	if len(args) == 0 {
+		return skyFail(errors.New("sky: missing subcommand"))
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "version":
+		skyEmit("version", map[string]any{"version": resolveVersion()})
+		return 0
+	case "register":
+		return skyRegister(ctx, rest)
+	case "scan":
+		return skyScan(ctx, rest)
+	case "endpoints":
+		return skyEndpoints(rest)
+	case "sub-fetch":
+		return skySubFetch(ctx, rest)
+	case "ping":
+		return skyPing(ctx, rest)
+	case "run":
+		return skyRun(ctx, rest)
+	}
+	return skyFail(fmt.Errorf("sky: unknown subcommand %q", sub))
+}
+
+// skyOptions builds connect options exactly the way the CLI does (flag
+// defaults, then settings), so the WARP engine sees what it expects.
+func skyOptions(proto string) (options, error) {
+	cmd := lookupCommand("connect")
+	if cmd == nil {
+		return options{}, errors.New("connect command missing")
+	}
+	var o options
+	fs := flag.NewFlagSet("sky", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cmd.setup(fs, &o)
+	if proto == "" {
+		proto = protoAWG
+	}
+	if err := fs.Parse([]string{"-p", proto}); err != nil {
+		return o, err
+	}
+	applyCommonFlags(fs, &o)
+	s := defaultSettings()
+	s.Proto = proto
+	s.AutoRepair = false
+	s.apply(&o)
+	o.proto = proto
+	o.noGuard = true
+	o.noProxy = true
+	if p, err := accountPath(); err == nil {
+		o.accountPath = p
+	}
+	return o, nil
+}
+
+func skyRegister(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("register", flag.ContinueOnError)
+	fresh := fs.Bool("fresh", false, "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	o, err := skyOptions(protoAWG)
+	if err != nil {
+		return skyFail(err)
+	}
+	o.freshAccount = *fresh
+	if err := ensureAccount(ctx, o); err != nil {
+		return skyFail(err)
+	}
+	skyEmit("registered", nil)
+	return 0
+}
+
+func skyEndpointJSON(list []cachedEndpoint) []map[string]any {
+	out := []map[string]any{}
+	for _, ce := range list {
+		if !ce.Working || ce.Endpoint == "" {
+			continue
+		}
+		out = append(out, map[string]any{
+			"endpoint": ce.Endpoint,
+			"country":  ce.Country,
+			"colo":     ce.Colo,
+			"city":     ce.NodeCity,
+			"ping_ms":  ce.EpPingMS,
+			"tun_ms":   ce.TunPingMS,
+			"loss":     ce.Loss,
+			"speed":    ce.Speed,
+		})
+	}
+	return out
+}
+
+func skyScan(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	proto := fs.String("p", protoAWG, "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	if err := skyCheckProto(*proto); err != nil {
+		return skyFail(err)
+	}
+	o, err := skyOptions(*proto)
+	if err != nil {
+		return skyFail(err)
+	}
+	o.scanNow = true
+	results, _, err := runCachedScan(ctx, o)
+	if err != nil {
+		return skyFail(err)
+	}
+	skyEmit("endpoints", map[string]any{"proto": *proto, "endpoints": skyEndpointJSON(results)})
+	return 0
+}
+
+// skyEndpoints prints the cached scan for a protocol without scanning.
+func skyEndpoints(args []string) int {
+	fs := flag.NewFlagSet("endpoints", flag.ContinueOnError)
+	proto := fs.String("p", protoAWG, "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	o, err := skyOptions(*proto)
+	if err != nil {
+		return skyFail(err)
+	}
+	cs, ok := cachedScanFor(scanKeyFor(o), scanFamilyV6())
+	if !ok {
+		skyEmit("endpoints", map[string]any{"proto": *proto, "endpoints": []any{}})
+		return 0
+	}
+	skyEmit("endpoints", map[string]any{"proto": *proto, "endpoints": skyEndpointJSON(cs.Results), "at": cs.At.Unix()})
+	return 0
+}
+
+func skyCheckProto(p string) error {
+	switch p {
+	case protoAWG, protoWG, protoMASQUE, "masque-h2":
+		return nil
+	}
+	return fmt.Errorf("Sky 暂不支持协议 %q（支持 awg / wg / masque / masque-h2）", p)
+}
+
+func skySubFetch(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("sub-fetch", flag.ContinueOnError)
+	u := fs.String("url", "", "")
+	ua := fs.String("ua", "clash.meta", "")
+	file := fs.String("file", "", "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	var raw []byte
+	var err error
+	switch {
+	case *file != "":
+		raw, err = os.ReadFile(*file)
+	case strings.HasPrefix(strings.ToLower(*u), "http://") || strings.HasPrefix(strings.ToLower(*u), "https://"):
+		if strings.TrimSpace(*ua) != "" {
+			subscriptionUA = *ua
+		}
+		raw, err = FetchSubscription(ctx, *u, defaultFetchTimeout)
+	case *u != "":
+		// A single node URI or a pasted block of them.
+		raw = []byte(*u)
+	default:
+		err = errors.New("没有提供订阅链接或文件")
+	}
+	if err != nil {
+		return skyFail(err)
+	}
+	parsed, err := ParseSubscription(raw)
+	if err != nil {
+		return skyFail(err)
+	}
+	nodes := []ProxySpec{}
+	used := map[string]bool{}
+	for _, p := range parsed.Proxies {
+		if used[p.Name] {
+			continue
+		}
+		used[p.Name] = true
+		if p.CC == "" {
+			p.CC = countryFromName(p.Name)
+		}
+		nodes = append(nodes, p)
+	}
+	skyEmit("nodes", map[string]any{"nodes": nodes, "count": len(nodes)})
+	return 0
+}
+
+// skyPing measures TCP connect time to each node's server:port. It never
+// touches a core and never picks anything: it only reports numbers.
+func skyPing(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("ping", flag.ContinueOnError)
+	file := fs.String("nodes", "", "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	data, err := os.ReadFile(*file)
+	if err != nil {
+		return skyFail(err)
+	}
+	var nodes []ProxySpec
+	if err := json.Unmarshal(data, &nodes); err != nil {
+		return skyFail(err)
+	}
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	out := map[string]int64{}
+	for _, n := range nodes {
+		host := toStr(n.Fields["server"])
+		port := toStr(n.Fields["port"])
+		name := n.Name
+		if host == "" || port == "" {
+			out[name] = -1
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			start := time.Now()
+			d := net.Dialer{Timeout: 4 * time.Second}
+			c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+			ms := int64(-1)
+			if err == nil {
+				ms = time.Since(start).Milliseconds()
+				if ms == 0 {
+					ms = 1
+				}
+				c.Close()
+			}
+			mu.Lock()
+			out[name] = ms
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	skyEmit("ping", map[string]any{"result": out})
+	return 0
+}
+
+func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
+	proto := sp.Proto
+	if sp.Mode == "sub" {
+		proto = protoAWG
+	}
+	o, err := skyOptions(proto)
+	if err != nil {
+		return nil, o, err
+	}
+	if sp.ProxyMode != "" {
+		o.proxyMode = sp.ProxyMode
+	}
+	if sp.DNS != "" {
+		o.dns = sp.DNS
+	}
+	if sp.MTU > 0 {
+		o.mtu = sp.MTU
+	}
+	o.mixedPort = sp.MixedPort
+	o.apiPort = sp.APIPort
+	if o.mixedPort == 0 {
+		o.mixedPort = 17890
+	}
+	if o.apiPort == 0 {
+		o.apiPort = 17891
+	}
+	o.allowLan = false
+	o.tunMode = !sp.NoTun
+	if !sp.NoTun {
+		o.androidTunFD = 3 // first ExtraFiles entry in the core process
+	}
+	switch sp.Mode {
+	case "sub":
+		if sp.Node.Name == "" || sp.Node.Type == "" {
+			return nil, o, errors.New("没有选择节点")
+		}
+		o.connMode = "subscription"
+		o.customProxies = []ProxySpec{sp.Node}
+		o.activeProxy = sp.Node.Name
+		cfg, err := renderSubscriptionConfig(o)
+		return cfg, o, err
+	case "warp", "":
+		if err := skyCheckProto(proto); err != nil {
+			return nil, o, err
+		}
+		if sp.Endpoint == "" {
+			return nil, o, errors.New("没有选择端点：请先扫描并选择一个端点")
+		}
+		if err := ensureAccount(ctx, o); err != nil {
+			return nil, o, fmt.Errorf("account: %w", err)
+		}
+		cs, ok := cachedScanFor(scanKeyFor(o), scanFamilyV6())
+		if !ok {
+			return nil, o, errors.New("端点缓存已过期，请重新扫描后再选择")
+		}
+		ce, ok := pickForced(cs.Results, sp.Endpoint)
+		if !ok {
+			return nil, o, fmt.Errorf("端点 %s 不在扫描结果中，请重新扫描", sp.Endpoint)
+		}
+		skyEndpointMeta = ce
+		cfg, err := renderClientConfig(o, ce, mustParseProto(proto))
+		return cfg, o, err
+	}
+	return nil, o, fmt.Errorf("未知模式 %q", sp.Mode)
+}
+
+func skyRun(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	specPath := fs.String("spec", "", "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	data, err := os.ReadFile(*specPath)
+	if err != nil {
+		return skyFail(err)
+	}
+	var sp skySpec
+	if err := json.Unmarshal(data, &sp); err != nil {
+		return skyFail(err)
+	}
+	if sp.FailLimit <= 0 {
+		sp.FailLimit = 3
+	}
+	if sp.CheckInterval <= 0 {
+		sp.CheckInterval = 10
+	}
+	if sp.IPInterval <= 0 {
+		sp.IPInterval = 30
+	}
+	if sp.CorePath == "" {
+		return skyFail(errors.New("缺少 mihomo 核心路径"))
+	}
+
+	skyEmit("state", map[string]any{"state": "preparing"})
+	cfg, o, err := skyRenderConfig(ctx, sp)
+	if err != nil {
+		return skyFail(err)
+	}
+	home, err := appDir()
+	if err != nil {
+		return skyFail(err)
+	}
+	work := filepath.Join(home, "sky-core")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		return skyFail(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "config.yaml"), cfg, 0o600); err != nil {
+		return skyFail(err)
+	}
+
+	var extra []*os.File
+	if !sp.NoTun {
+		skyEmit("state", map[string]any{"state": "waiting_tun"})
+		f, err := receiveTunFD(sp.FDSocket)
+		if err != nil {
+			return skyFail(err)
+		}
+		extra = append(extra, f)
+	}
+
+	coreCtx, coreCancel := context.WithCancel(context.Background())
+	defer coreCancel()
+	cmd := exec.CommandContext(coreCtx, sp.CorePath, "-d", work, "-f", filepath.Join(work, "config.yaml"))
+	cmd.ExtraFiles = extra
+	stdout, _ := cmd.StdoutPipe()
+	cmd.Stderr = cmd.Stdout
+	skyEmit("state", map[string]any{"state": "starting_core"})
+	if err := cmd.Start(); err != nil {
+		return skyFail(fmt.Errorf("启动核心失败: %w", err))
+	}
+	for _, f := range extra {
+		f.Close() // the core holds its own copy now
+	}
+	coreDone := make(chan error, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.Contains(line, "level=error") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=warn") {
+				skyEmit("core_log", map[string]any{"msg": line})
+			}
+		}
+		coreDone <- cmd.Wait()
+	}()
+	stopCore := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-coreDone:
+			case <-time.After(3 * time.Second):
+				coreCancel()
+			}
+		}
+	}
+
+	if err := skyWaitPort(ctx, o.mixedPort, 15*time.Second, coreDone); err != nil {
+		stopCore()
+		return skyFail(err)
+	}
+	skyEmit("state", map[string]any{"state": "verifying"})
+	st, err := fetchSessionProbe(o.mixedPort, o.ipFamily())
+	if err != nil {
+		stopCore()
+		skyEmit("unavailable", map[string]any{"reason": "节点无法连通：" + err.Error(), "fails": 1})
+		skyEmit("disconnected", map[string]any{"reason": "首次验证失败，未连接"})
+		return 3
+	}
+	label := sp.Endpoint
+	if sp.Mode == "sub" {
+		label = sp.Node.Name
+	}
+	baseIP := st.ExitIP
+	if st.Country == "" {
+		st.Country = skyEndpointMeta.Country
+	}
+	if st.Colo == "" {
+		st.Colo = skyEndpointMeta.Colo
+	}
+	if sp.Mode == "sub" && st.Country == "" {
+		st.Country = sp.Node.CC
+	}
+	skyEmit("connected", map[string]any{
+		"node": label, "mode": sp.Mode, "proto": sp.Proto,
+		"ip": st.ExitIP, "ipv6": st.ExitIPv6, "country": st.Country, "colo": st.Colo,
+		"latency_ms": st.LatencyMS,
+	})
+
+	checkT := time.NewTicker(time.Duration(sp.CheckInterval) * time.Second)
+	ipT := time.NewTicker(time.Duration(sp.IPInterval) * time.Second)
+	trafT := time.NewTicker(2 * time.Second)
+	defer checkT.Stop()
+	defer ipT.Stop()
+	defer trafT.Stop()
+	fails := 0
+	alerted := false
+	for {
+		select {
+		case <-ctx.Done():
+			stopCore()
+			skyEmit("disconnected", map[string]any{"reason": "用户断开"})
+			return 0
+		case err := <-coreDone:
+			msg := "核心已退出"
+			if err != nil {
+				msg += "：" + err.Error()
+			}
+			skyEmit("unavailable", map[string]any{"reason": msg, "fails": fails})
+			skyEmit("disconnected", map[string]any{"reason": msg})
+			return 4
+		case <-trafT.C:
+			if up, down, ok := skyTraffic(o.apiPort); ok {
+				skyEmit("traffic", map[string]any{"up": up, "down": down})
+			}
+		case <-checkT.C:
+			start := time.Now()
+			ok := skyQuickCheck(o.mixedPort)
+			if ok {
+				if alerted {
+					skyEmit("recovered", map[string]any{"node": label})
+				}
+				fails, alerted = 0, false
+				skyEmit("health", map[string]any{"ok": true, "rtt_ms": time.Since(start).Milliseconds()})
+				continue
+			}
+			fails++
+			skyEmit("health", map[string]any{"ok": false, "fails": fails})
+			if fails >= sp.FailLimit && !alerted {
+				alerted = true
+				skyEmit("unavailable", map[string]any{"reason": fmt.Sprintf("节点 %s 连续 %d 次检测失败", label, fails), "fails": fails})
+				if sp.FailAction == "disconnect" {
+					stopCore()
+					skyEmit("disconnected", map[string]any{"reason": "节点不可用，已按设置自动断开"})
+					return 3
+				}
+			}
+		case <-ipT.C:
+			if fails > 0 {
+				continue
+			}
+			cur, err := fetchExitProbe(o.mixedPort, 0, 0)
+			if err != nil || cur.ExitIP == "" {
+				continue
+			}
+			if baseIP != "" && cur.ExitIP != baseIP {
+				skyEmit("ip_changed", map[string]any{"old": baseIP, "new": cur.ExitIP, "country": cur.Country, "colo": cur.Colo})
+				if sp.IPChangeAction == "disconnect" {
+					stopCore()
+					skyEmit("disconnected", map[string]any{"reason": "出口 IP 发生变化，已按设置自动断开"})
+					return 5
+				}
+				baseIP = cur.ExitIP
+			}
+		}
+	}
+}
+
+func skyWaitPort(ctx context.Context, port int, timeout time.Duration, done <-chan error) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			return fmt.Errorf("核心启动后立即退出: %v", err)
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 300*time.Millisecond)
+		if err == nil {
+			c.Close()
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return errors.New("核心启动超时")
+}
+
+// skyQuickCheck is one HTTP round trip through the session.
+func skyQuickCheck(mixedPort int) bool {
+	client := newProxyHTTPClient(mixedPort, 8*time.Second)
+	for _, u := range []string{"https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204"} {
+		resp, err := client.Get(u)
+		if err == nil {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode < 500 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func skyTraffic(apiPort int) (int64, int64, bool) {
+	c := http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/connections", apiPort))
+	if err != nil {
+		return 0, 0, false
+	}
+	defer resp.Body.Close()
+	var v struct {
+		UploadTotal   int64 `json:"uploadTotal"`
+		DownloadTotal int64 `json:"downloadTotal"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&v) != nil {
+		return 0, 0, false
+	}
+	return v.UploadTotal, v.DownloadTotal, true
+}

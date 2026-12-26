@@ -827,7 +827,7 @@ func fetchSubscriptionOnce(ctx context.Context, client *http.Client, rawURL stri
 	if err != nil {
 		return nil, false, fmt.Errorf("fetch subscription: %w", err)
 	}
-	req.Header.Set("User-Agent", "warp-client/1.0 (+subscription)")
+	req.Header.Set("User-Agent", subscriptionUA)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, true, fmt.Errorf("fetch subscription: %w", err)

@@ -239,6 +239,10 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "sky" {
+		// Sky (Android) bridge: JSON-lines protocol the Android app drives.
+		os.Exit(runSky(os.Args[2:]))
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "proxy-helper" {
 		// Internal: the elevated half of the blocked-proxy fallback. Not in
 		// the command list on purpose — users never type this by hand.

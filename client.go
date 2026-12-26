@@ -1032,8 +1032,15 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "system" || v == "mixed" {
 			tunStack = v
 		}
-		fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n  inet4-address: [%s]\n  inet6-address: [%s]\n", tunStack, tunMTU, tunPrefixIPv4, tunPrefixIPv6)
-		if opts.tunDevice != "" {
+		if opts.androidTunFD > 0 {
+			// Android: the VpnService owns the interface and its routes; the core
+			// only reads/writes the fd it inherited. DNS is always hijacked so the
+			// resolver the VpnService advertises lands in mihomo.
+			fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  file-descriptor: %d\n  auto-route: false\n  auto-detect-interface: false\n  inet4-address: [%s]\n  dns-hijack:\n    - any:53\n", tunStack, tunMTU, opts.androidTunFD, tunPrefixIPv4)
+		} else {
+			fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n  inet4-address: [%s]\n  inet6-address: [%s]\n", tunStack, tunMTU, tunPrefixIPv4, tunPrefixIPv6)
+		}
+		if opts.tunDevice != "" && opts.androidTunFD <= 0 {
 			// Stable name, so sessions reuse one wintun device instead of
 			// creating a new one per connect. sing-tun turns this into the
 			// device GUID (MD5), so a crashed session leaves a phantom node
@@ -1042,7 +1049,7 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 			// that orphan first (core.CleanStaleWintun).
 			fmt.Fprintf(b, "  device: %q\n", opts.tunDevice)
 		}
-		if dnsLeakProtected(opts) {
+		if dnsLeakProtected(opts) && opts.androidTunFD <= 0 {
 			// Covers applications that ignore the system resolver: their port
 			// 53 traffic enters the tunnel and is answered by mihomo instead
 			// of escaping to the local network's DNS.
