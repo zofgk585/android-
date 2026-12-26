@@ -45,18 +45,19 @@ data class Endpoint(
     val country: String,
     val colo: String,
     val city: String,
+    val iso: String,
     val pingMs: Long,
     val speed: Double,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("endpoint", endpoint); put("country", country); put("colo", colo); put("city", city)
-        put("ping_ms", pingMs); put("speed", speed)
+        put("iso", iso); put("ping_ms", pingMs); put("speed", speed)
     }
 
     companion object {
         fun from(o: JSONObject) = Endpoint(
             o.optString("endpoint"), o.optString("country"), o.optString("colo"),
-            o.optString("city"), o.optLong("ping_ms"), o.optDouble("speed", 0.0),
+            o.optString("city"), o.optString("iso"), o.optLong("ping_ms"), o.optDouble("speed", 0.0),
         )
     }
 }

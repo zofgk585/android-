@@ -32,9 +32,13 @@ jobs:
             -ldflags "-s -w -X main.version=sky-0.1.${{ github.run_number }}" \
             -o android/app/src/main/jniLibs/arm64-v8a/libsky.so .
 
+      # The linux build, not the android one: the android build always reads
+      # /data/system/packages.xml for per-app rules, which a non-root app cannot,
+      # and its TUN then refuses to start. A static linux/arm64 Go binary runs
+      # on Android and takes the VpnService fd the same way.
       - name: Fetch mihomo core
         run: |
-          curl -fsSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-android-arm64-v8-${MIHOMO_VERSION}.gz"
+          curl -fsSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-arm64-${MIHOMO_VERSION}.gz"
           gunzip -c mihomo.gz > android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
           chmod +x android/app/src/main/jniLibs/arm64-v8a/*.so
           ls -la android/app/src/main/jniLibs/arm64-v8a

@@ -92,6 +92,9 @@ type skySpec struct {
 
 func runSky(args []string) int {
 	connectStage = func(s string) { skyLog(s) }
+	// The app closes our stdout when it stops a session; a write after that
+	// must not kill the process before it has stopped the core.
+	signal.Ignore(syscall.SIGPIPE)
 	if len(args) == 0 {
 		return skyFail(errors.New("sky: missing subcommand"))
 	}
@@ -263,6 +266,7 @@ func skyEndpointJSON(list []cachedEndpoint) []map[string]any {
 			"country":  ce.Country,
 			"colo":     ce.Colo,
 			"city":     ce.NodeCity,
+			"iso":      ce.NodeISO,
 			"ping_ms":  ce.EpPingMS,
 			"tun_ms":   ce.TunPingMS,
 			"loss":     ce.Loss,
@@ -557,11 +561,18 @@ func skyRun(ctx context.Context, args []string) int {
 		f.Close() // the core holds its own copy now
 	}
 	coreDone := make(chan error, 1)
+	tunFailed := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
 			line := sc.Text()
+			if strings.Contains(line, "Start TUN listening error") {
+				select {
+				case tunFailed <- line:
+				default:
+				}
+			}
 			if strings.Contains(line, "level=error") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=warn") {
 				skyEmit("core_log", map[string]any{"msg": line})
 			}
@@ -584,7 +595,18 @@ func skyRun(ctx context.Context, args []string) int {
 		return skyFail(err)
 	}
 	skyEmit("state", map[string]any{"state": "verifying"})
-	st, err := fetchSessionProbe(o.mixedPort, o.ipFamily())
+	if !sp.NoTun {
+		select {
+		case line := <-tunFailed:
+			stopCore()
+			return skyFail(fmt.Errorf("核心无法接管 VPN 接口（TUN 启动失败）：%s", line))
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+	st, err := skyTrace(o.mixedPort)
+	if err != nil {
+		st, err = fetchSessionProbe(o.mixedPort, o.ipFamily())
+	}
 	if err != nil {
 		stopCore()
 		skyEmit("unavailable", map[string]any{"reason": "节点无法连通：" + err.Error(), "fails": 1})
@@ -601,6 +623,9 @@ func skyRun(ctx context.Context, args []string) int {
 	}
 	if st.Colo == "" {
 		st.Colo = skyEndpointMeta.Colo
+	}
+	if sp.Mode != "sub" && skyEndpointMeta.NodeISO != "" {
+		st.Country = skyEndpointMeta.NodeISO
 	}
 	if sp.Mode == "sub" && st.Country == "" {
 		st.Country = sp.Node.CC
@@ -663,19 +688,27 @@ func skyRun(ctx context.Context, args []string) int {
 			if fails > 0 {
 				continue
 			}
-			cur, err := fetchExitProbe(o.mixedPort, 0, 0)
-			if err != nil || cur.ExitIP == "" {
+			cur, err := skyTrace(o.mixedPort)
+			if err != nil || cur.ExitIP == "" || baseIP == "" || cur.ExitIP == baseIP {
+				if baseIP == "" && err == nil {
+					baseIP = cur.ExitIP
+				}
 				continue
 			}
-			if baseIP != "" && cur.ExitIP != baseIP {
-				skyEmit("ip_changed", map[string]any{"old": baseIP, "new": cur.ExitIP, "country": cur.Country, "colo": cur.Colo})
-				if sp.IPChangeAction == "disconnect" {
-					stopCore()
-					skyEmit("disconnected", map[string]any{"reason": "出口 IP 发生变化，已按设置自动断开"})
-					return 5
-				}
-				baseIP = cur.ExitIP
+			// Confirm with a second read before alerting: one odd answer is
+			// not a moved exit.
+			time.Sleep(2 * time.Second)
+			again, err := skyTrace(o.mixedPort)
+			if err != nil || again.ExitIP != cur.ExitIP {
+				continue
 			}
+			skyEmit("ip_changed", map[string]any{"old": baseIP, "new": cur.ExitIP, "country": cur.Country, "colo": cur.Colo})
+			if sp.IPChangeAction == "disconnect" {
+				stopCore()
+				skyEmit("disconnected", map[string]any{"reason": "出口 IP 发生变化，已按设置自动断开"})
+				return 5
+			}
+			baseIP = cur.ExitIP
 		}
 	}
 }
@@ -731,4 +764,25 @@ func skyTraffic(apiPort int) (int64, int64, bool) {
 		return 0, 0, false
 	}
 	return v.UploadTotal, v.DownloadTotal, true
+}
+
+// skyTrace reads the exit through ONE fixed source (Cloudflare's trace), so the
+// exit-IP watch compares like with like: mixing IP-echo services made a WARP
+// session look like it moved when two services simply saw different egress.
+func skyTrace(mixedPort int) (clientState, error) {
+	client := newProxyHTTPClient(mixedPort, 8*time.Second)
+	resp, err := client.Get("https://www.cloudflare.com/cdn-cgi/trace")
+	if err != nil {
+		return clientState{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return clientState{}, err
+	}
+	st := clientState{ExitIP: traceField(string(body), "ip"), Country: traceField(string(body), "loc"), Colo: traceField(string(body), "colo")}
+	if st.ExitIP == "" {
+		return st, errors.New("trace 无 ip 字段")
+	}
+	return st, nil
 }

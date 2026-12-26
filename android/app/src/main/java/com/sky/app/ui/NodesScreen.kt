@@ -113,7 +113,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.warpSection(vm: MainV
                     val sel = settings.mode == "warp" && settings.endpoint == e.endpoint
                     GlassCard(onClick = { if (!locked) vm.selectEndpoint(e.endpoint) }, padding = 14.dp) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(flagOf(e.country), fontSize = 22.sp)
+                            Text(flagOf(e.iso.ifEmpty { e.country }), fontSize = 22.sp)
                             Spacer(Modifier.size(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(e.endpoint, color = cs.onSurface, fontWeight = FontWeight.SemiBold)
