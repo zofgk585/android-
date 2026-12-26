@@ -53,7 +53,12 @@ object Engine {
      * Runs a short command and returns the last event other than "log", or an
      * "error" event. [onLog] receives progress lines.
      */
-    suspend fun call(ctx: Context, vararg args: String, onLog: (String) -> Unit = {}): JSONObject =
+    suspend fun call(
+        ctx: Context,
+        vararg args: String,
+        onProgress: (JSONObject) -> Unit = {},
+        onLog: (String) -> Unit = {},
+    ): JSONObject =
         withContext(Dispatchers.IO) {
             val p = try {
                 process(ctx, *args)
@@ -66,6 +71,7 @@ object Engine {
                 val o = runCatching { JSONObject(line) }.getOrNull() ?: return@forEachLine
                 when (o.optString("event")) {
                     "log" -> onLog(o.optString("msg"))
+                    "progress" -> onProgress(o)
                     else -> last = o
                 }
             }

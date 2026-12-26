@@ -128,7 +128,73 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .sortedWith(compareBy({ if (it.optLong("latency_ms") > 0) 0 else 1 }, { it.optLong("latency_ms") }))
             prefs.saveVPNGate(list)
             _vpngate.value = list
-            _toast.value = "共 ${list.size} 个中继，请手动选择"
+            _toast.value = "共 ${list.size} 个中继，开始自动测试…"
+            if (_settings.value.endpoint.isNotEmpty()) testVPNGate()
+        }
+    }
+
+    /**
+     * Real OpenVPN handshake + download test of the relays through the chosen
+     * WARP entry endpoint. Results only rank the list; nothing is selected.
+     */
+    fun testVPNGate(all: Boolean = false) {
+        if (_busy.value.isNotEmpty()) return
+        val s = _settings.value
+        if (s.endpoint.isEmpty()) {
+            _toast.value = "请先选择 WARP 入口端点，测试走同一条路径"
+            return
+        }
+        val list = _vpngate.value
+        if (list.isEmpty()) {
+            fetchVPNGate(false)
+            return
+        }
+        val targets = if (all) list else list.take(30)
+        val core = ctx().applicationInfo.nativeLibraryDir + "/libmihomo.so"
+        viewModelScope.launch {
+            _busy.value = "正在测试 ${targets.size} 个中继（真实握手，经 ${s.endpoint}）…"
+            val r = Engine.call(
+                ctx(), "vpngate-test", "-p", s.proto, "-endpoint", s.endpoint, "-core", core,
+                "-ids", targets.joinToString(",") { it.optString("id") }, "-c", "5",
+                onProgress = { p ->
+                    _busy.value = "正在测试中继 ${p.optInt("done")}/${p.optInt("total")}…"
+                },
+            ) { VpnState.log(it) }
+            _busy.value = ""
+            if (r.optString("event") != "vpngate_test") {
+                _toast.value = r.optString("msg").ifEmpty { "测试失败" }
+                return@launch
+            }
+            val res = r.optJSONArray("results") ?: JSONArray()
+            val byId = (0 until res.length()).map { res.getJSONObject(it) }.associateBy { it.optString("id") }
+            val merged = _vpngate.value.map { n ->
+                val t = byId[n.optString("id")] ?: return@map n
+                JSONObject(n.toString()).apply {
+                    put("test_ms", t.optLong("ms"))
+                    put("test_bps", t.optLong("bps"))
+                    if (t.has("err")) put("test_err", t.optString("err")) else remove("test_err")
+                }
+            }.sortedWith(
+                compareBy<JSONObject>(
+                    {
+                        when {
+                            it.has("test_err") -> 2
+                            it.optLong("test_ms") > 0 -> 0
+                            else -> 1
+                        }
+                    },
+                    { if (it.optLong("test_ms") > 0) it.optLong("test_ms") else it.optLong("latency_ms") },
+                ),
+            )
+            prefs.saveVPNGate(merged)
+            _vpngate.value = merged
+            // Refresh the pinned copy's test fields without changing the pin itself.
+            _vpngatePin.value?.let { pin ->
+                merged.firstOrNull { it.optString("id") == pin.optString("id") }?.let {
+                    prefs.saveVPNGatePin(it); _vpngatePin.value = it
+                }
+            }
+            _toast.value = "测试完成：${r.optInt("ok")}/${r.optInt("total")} 个可用，请手动选择"
         }
     }
 

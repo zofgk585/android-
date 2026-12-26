@@ -148,8 +148,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: Ma
             Pill("VPN Gate 中继", pin != null, { if (!locked && list.isEmpty()) vm.fetchVPNGate(false) })
             Pill("刷新列表", false, { if (!locked) vm.fetchVPNGate(true) })
         }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("测试前 30 个", false, { if (!locked) vm.testVPNGate(false) })
+            Pill("测试全部", false, { if (!locked) vm.testVPNGate(true) })
+        }
         Text(
-            "选中中继后流量走 WARP → 该中继，出口 IP 就是中继的 IP。中继失效只会提醒或断开，不会换成别的中继。",
+            "选中中继后流量走 WARP → 该中继。测试会经你选的 WARP 入口做真实握手；绿色=握手快，✕=不可用/拒绝认证。中继失效只会提醒或断开，不会换成别的中继。",
             color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, start = 4.dp),
         )
         if (pin != null) {
@@ -168,7 +173,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: Ma
                 list.take(60).forEach { n ->
                     val id = n.optString("id")
                     val sel = pin?.optString("id") == id
-                    val ms = n.optLong("latency_ms")
+                    val tested = n.has("test_ms") || n.has("test_err")
+                    val tms = n.optLong("test_ms")
+                    val terr = n.optString("test_err")
+                    val ms = if (tested) tms else n.optLong("latency_ms")
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -183,16 +191,30 @@ private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: Ma
                         Column(Modifier.weight(1f)) {
                             Text("${n.optString("ip")}:${n.optInt("port")}", color = cs.onSurface)
                             Text(
-                                "${n.optString("country_long")} · ${n.optString("transport").uppercase()} · ${n.optString("class")}",
+                                buildString {
+                                    append(n.optString("country_long")).append(" · ").append(n.optString("transport").uppercase())
+                                    when {
+                                        terr == "AUTH_FAILED" -> append(" · 拒绝认证")
+                                        terr.isNotEmpty() -> append(" · 测试不通")
+                                        tms > 0 -> append(" · 实测 ${n.optLong("test_bps") / 1024} KB/s")
+                                        else -> append(" · 未实测")
+                                    }
+                                },
                                 color = cs.onSurfaceVariant, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Text(
-                            if (ms > 0) "$ms ms" else "—", fontSize = 12.sp,
+                            when {
+                                tested && terr.isNotEmpty() -> "✕"
+                                tested && ms > 0 -> "握手 ${"%.1f".format(ms / 1000.0)}s"
+                                ms > 0 -> "$ms ms"
+                                else -> "—"
+                            },
+                            fontSize = 12.sp,
                             color = when {
-                                ms <= 0 -> cs.onSurfaceVariant
-                                ms < 200 -> Color(0xFF34C759)
-                                ms < 500 -> Color(0xFFFF9F0A)
+                                ms <= 0 -> if (tested) cs.error else cs.onSurfaceVariant
+                                ms < (if (tested) 5000 else 200) -> Color(0xFF34C759)
+                                ms < (if (tested) 12000 else 500) -> Color(0xFFFF9F0A)
                                 else -> cs.error
                             },
                         )

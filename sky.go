@@ -123,6 +123,8 @@ func runSky(args []string) int {
 		return skyPing(ctx, rest)
 	case "vpngate":
 		return skyVPNGate(ctx, rest)
+	case "vpngate-test":
+		return skyVPNGateTest(ctx, rest)
 	case "run":
 		return skyRun(ctx, rest)
 	}
@@ -593,12 +595,19 @@ func skyRun(ctx context.Context, args []string) int {
 	}
 	coreDone := make(chan error, 1)
 	tunFailed := make(chan string, 1)
+	authFailed := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		lim := &skyLogLimiter{}
 		for sc.Scan() {
 			line := sc.Text()
+			if vpnAuthFailure(line) != "" {
+				select {
+				case authFailed <- line:
+				default:
+				}
+			}
 			if strings.Contains(line, "Start TUN listening error") {
 				select {
 				case tunFailed <- line:
@@ -637,7 +646,23 @@ func skyRun(ctx context.Context, args []string) int {
 		case <-time.After(1500 * time.Millisecond):
 		}
 	}
+	if sp.VPNGate != nil {
+		// An OpenVPN relay through WARP needs 5-30s to link. Wait for the real
+		// handshake before the first data-plane check, and stop at once on a
+		// definitive AUTH_FAILED. The relay is never swapped for another one.
+		skyEmit("log", map[string]any{"msg": "等待 VPN Gate 中继握手（最长 35 秒）…"})
+		if err := skyWaitOpenVPN(ctx, o.apiPort, 35*time.Second, authFailed, coreDone); err != nil {
+			stopCore()
+			skyEmit("unavailable", map[string]any{"reason": err.Error(), "first": true})
+			skyEmit("disconnected", map[string]any{"reason": "首次验证失败，未连接"})
+			return 3
+		}
+	}
 	st, err := skyTrace(o.mixedPort)
+	if err != nil && sp.VPNGate != nil {
+		time.Sleep(time.Second)
+		st, err = skyTrace(o.mixedPort)
+	}
 	if err != nil {
 		st, err = fetchSessionProbe(o.mixedPort, o.ipFamily())
 	}
@@ -915,5 +940,135 @@ func skyVPNGate(ctx context.Context, args []string) int {
 		out = append(out, row{vpnGateNode: n, ID: n.id(), Transport: n.transport(), Latency: n.LatencyMS})
 	}
 	skyEmit("vpngate", map[string]any{"nodes": out, "count": len(out)})
+	return 0
+}
+
+func skyWaitOpenVPN(ctx context.Context, apiPort int, window time.Duration, auth <-chan string, coreDone <-chan error) error {
+	deadline := time.Now().Add(window)
+	start := time.Now()
+	type res struct {
+		ms  int
+		err error
+	}
+	for time.Now().Before(deadline) {
+		remain := time.Until(deadline)
+		if remain > 20*time.Second {
+			remain = 20 * time.Second
+		}
+		ch := make(chan res, 1)
+		go func(t time.Duration) {
+			ms, err := proxyDelayMS(ctx, apiPort, mihomoOpenVPNName, t)
+			ch <- res{ms, err}
+		}(remain)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-auth:
+			return errors.New("该 VPN Gate 中继拒绝认证（AUTH_FAILED），请手动换一个中继")
+		case err := <-coreDone:
+			return fmt.Errorf("核心意外退出: %v", err)
+		case r := <-ch:
+			if r.err == nil && r.ms > 0 {
+				skyEmit("log", map[string]any{"msg": fmt.Sprintf("中继握手完成（%ds，延迟 %dms）", int(time.Since(start).Seconds()), r.ms)})
+				return nil
+			}
+		}
+		select {
+		case <-auth:
+			return errors.New("该 VPN Gate 中继拒绝认证（AUTH_FAILED），请手动换一个中继")
+		case <-time.After(700 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("VPN Gate 中继 %s 内未完成握手（中继可能已下线或被干扰）", window)
+}
+
+// skyVPNGateTest measures relays with a real OpenVPN handshake + download
+// through the chosen WARP endpoint. It only reports; it never picks one.
+func skyVPNGateTest(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("vpngate-test", flag.ContinueOnError)
+	proto := fs.String("p", protoAWG, "")
+	endpoint := fs.String("endpoint", "", "")
+	core := fs.String("core", "", "")
+	ids := fs.String("ids", "", "comma separated relay ids")
+	conc := fs.Int("c", 5, "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	if *core == "" || *endpoint == "" {
+		return skyFail(errors.New("需要 -core 与 -endpoint（请先选择 WARP 入口端点）"))
+	}
+	o, err := skyOptions(*proto)
+	if err != nil {
+		return skyFail(err)
+	}
+	if err := ensureAccount(ctx, o); err != nil {
+		return skyFail(err)
+	}
+	ce := cachedEndpoint{Endpoint: *endpoint}
+	if cs, ok := cachedScanFor(scanKeyFor(o), scanFamilyV6()); ok {
+		if f, ok := pickForced(cs.Results, *endpoint); ok {
+			ce = f
+		}
+	}
+	nodes, _ := loadVPNGateCache()
+	want := map[string]bool{}
+	for _, id := range strings.Split(*ids, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = true
+		}
+	}
+	byID := map[string]vpnGateNode{}
+	var pn []ProbeNode
+	for _, n := range nodes {
+		if n.Profile == "" || (len(want) > 0 && !want[n.id()]) {
+			continue
+		}
+		byID[n.id()] = n
+		pn = append(pn, ProbeNode{ID: n.id(), Region: n.CountryShort, Server: n.IP, Port: n.Port, Proto: n.Proto})
+	}
+	if len(pn) == 0 {
+		return skyFail(errors.New("没有可测的中继，请先刷新列表"))
+	}
+	home, _ := appDir()
+	cfg := DefaultProbeConfig()
+	cfg.CoreBin = *core
+	cfg.WorkDir = filepath.Join(home, "sky-probe")
+	_ = os.RemoveAll(cfg.WorkDir)
+	cfg.Concurrency = *conc
+	cfg.SkipReachCheck = true
+	cfg.BytesPerNode = 256 << 10
+	run := mustParseProto(*proto)
+	cfg.Render = func(id string) ([]byte, error) {
+		n, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("找不到中继 %s", id)
+		}
+		prof, err := parseOVPNProfile(n.Profile)
+		if err != nil {
+			return nil, err
+		}
+		return probeCarrierExitConfig(o, ce, run, prof, cfg.MixedPort, cfg.APIPort)
+	}
+	cfg.Progress = func(done, total int, cur string) {
+		skyEmit("progress", map[string]any{"done": done, "total": total, "current": cur})
+	}
+	out := RunOpenVPNProbe(ctx, cfg, pn)
+	_ = os.RemoveAll(cfg.WorkDir)
+	rows := make([]map[string]any, 0, len(out))
+	ok := 0
+	for _, r := range out {
+		m := map[string]any{"id": r.NodeID, "ms": r.HandshakeMS, "bps": r.Bps, "stage": r.Stage}
+		if r.Err != nil && !r.HandshakeOnly {
+			e := r.Err.Error()
+			if vpnAuthFailure(e) != "" {
+				e = "AUTH_FAILED"
+			}
+			m["err"] = e
+		} else if r.HandshakeMS > 0 {
+			ok++
+		}
+		rows = append(rows, m)
+	}
+	skyEmit("vpngate_test", map[string]any{"results": rows, "ok": ok, "total": len(rows)})
 	return 0
 }
