@@ -35,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -153,6 +154,39 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
                 Segmented(
                     listOf("direct" to "节点直出", "vg" to "接 VPN Gate"), if (settings.subExit) "vg" else "direct",
                 ) { k -> if (!active) vm.update { it.copy(subExit = k == "vg") } }
+            }
+            if (settings.mode == "sub") {
+                Spacer(Modifier.height(10.dp))
+                var pick by remember { mutableStateOf(false) }
+                val nodes = subs.firstOrNull { it.id == settings.subId }?.nodes.orEmpty()
+                GlassCard(onClick = if (!active) ({ pick = true }) else null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("前置节点", color = cs.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text(settings.subVia.ifEmpty { "无（直连）" }, color = cs.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        if (!active) Icon(Icons.Rounded.ChevronRight, null, tint = cs.onSurfaceVariant)
+                    }
+                }
+                if (pick) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { pick = false },
+                        confirmButton = {},
+                        dismissButton = { androidx.compose.material3.TextButton({ pick = false }) { Text("取消") } },
+                        title = { Text("前置节点") },
+                        text = {
+                            androidx.compose.foundation.lazy.LazyColumn(Modifier.height(420.dp)) {
+                                item {
+                                    Text("无（直连）", Modifier.fillMaxWidth().clickable { vm.update { it.copy(subVia = "") }; pick = false }.padding(vertical = 12.dp),
+                                        color = if (settings.subVia.isEmpty()) cs.primary else cs.onSurface)
+                                }
+                                items(nodes.filter { it.name != settings.nodeName }.size) { i ->
+                                    val n = nodes.filter { it.name != settings.nodeName }[i]
+                                    Text("${flagOf(n.cc)} ${n.name}", Modifier.fillMaxWidth().clickable { vm.update { it.copy(subVia = n.name) }; pick = false }.padding(vertical = 12.dp),
+                                        color = if (settings.subVia == n.name) cs.primary else cs.onSurface)
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
 

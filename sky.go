@@ -68,15 +68,16 @@ func skyFail(err error) int {
 // skySpec is the session the app asks for. It is written by the app to a file
 // and passed with -spec, so node fields never travel on a command line.
 type skySpec struct {
-	Mode      string    `json:"mode"`     // "warp" | "sub"
-	Proto     string    `json:"proto"`    // warp: awg | wg | masque | masque-h2
-	Endpoint  string    `json:"endpoint"` // warp: the endpoint the user picked
-	Node      ProxySpec `json:"node"`     // sub: the node the user picked
-	ProxyMode string    `json:"proxy_mode"`
-	DNS       string    `json:"dns"`
-	MTU       int       `json:"mtu"`
-	MixedPort int       `json:"mixed_port"`
-	APIPort   int       `json:"api_port"`
+	Mode      string     `json:"mode"`          // "warp" | "sub"
+	Proto     string     `json:"proto"`         // warp: awg | wg | masque | masque-h2
+	Endpoint  string     `json:"endpoint"`      // warp: the endpoint the user picked
+	Node      ProxySpec  `json:"node"`          // sub: the node the user picked
+	Via       *ProxySpec `json:"via,omitempty"` // sub: optional front node the picked node dials through
+	ProxyMode string     `json:"proxy_mode"`
+	DNS       string     `json:"dns"`
+	MTU       int        `json:"mtu"`
+	MixedPort int        `json:"mixed_port"`
+	APIPort   int        `json:"api_port"`
 	// FailAction: "notify" keeps the session up and only reports; "disconnect"
 	// tears it down after FailLimit consecutive failed checks.
 	FailAction    string `json:"fail_action"`
@@ -486,6 +487,17 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 		o.connMode = "subscription"
 		o.customProxies = []ProxySpec{sp.Node}
 		o.activeProxy = sp.Node.Name
+		if sp.Via != nil && sp.Via.Name != "" && sp.Via.Name != sp.Node.Name {
+			// Chain: the picked node is dialed through the front node the user
+			// chose (e.g. OpenVPN nodes that a direct mainland link resets).
+			n := sp.Node
+			n.Fields = map[string]any{}
+			for k, v := range sp.Node.Fields {
+				n.Fields[k] = v
+			}
+			n.Fields["dialer-proxy"] = sp.Via.Name
+			o.customProxies = []ProxySpec{n, *sp.Via}
+		}
 		if sp.VPNGate != nil {
 			if sp.VPNGate.Profile == "" {
 				return nil, o, errors.New("VPN Gate 节点缺少配置，请刷新列表后重新选择")

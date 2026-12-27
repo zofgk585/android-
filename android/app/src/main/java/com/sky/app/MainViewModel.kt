@@ -64,6 +64,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val node = sub.nodes.firstOrNull { it.name == s.nodeName } ?: return null to "所选节点已不存在"
             spec.put("node", node.raw)
             label = node.name
+            if (s.subVia.isNotBlank() && s.subVia != node.name) {
+                val via = sub.nodes.firstOrNull { it.name == s.subVia } ?: return null to "前置节点已不存在"
+                spec.put("via", via.raw)
+                label = "${via.name} → ${node.name}"
+            }
         } else {
             if (s.endpoint.isBlank()) return null to "先扫描并选择 WARP 端点"
             spec.put("proto", s.proto).put("endpoint", s.endpoint)
