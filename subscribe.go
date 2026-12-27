@@ -54,6 +54,9 @@ type ProxySpec struct {
 	Name   string
 	Type   string
 	Fields map[string]any
+	// Front is the dialer-proxy the subscription asked for (a group or node
+	// name). It is never rendered as-is; the app asks the user to pick a front.
+	Front string `json:"front,omitempty"`
 	// DelayMS is the last measured HTTP round trip through this proxy via the
 	// mihomo delay API. 0 means "not tested yet" — those sort to the end.
 	DelayMS int `json:"delay_ms,omitempty"`
@@ -160,6 +163,8 @@ var allowedFields = map[string]bool{
 	"tls-crypt": true, "tls-crypt-v2": true, "comp-lzo": true, "peer-info": true,
 	"ping": true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
 	"ip-stack": true,
+	// masque / amneziawg
+	"uri": true, "amnezia-wg-option": true,
 }
 
 // deniedFields 是「明确丢弃」的键。
@@ -1389,6 +1394,10 @@ func specFromMap(m map[string]any) ProxySpec {
 		}
 		if nk == "type" {
 			sp.Type = strings.ToLower(toStr(v))
+			continue
+		}
+		if nk == "dialer-proxy" {
+			sp.Front = toStr(v)
 			continue
 		}
 		if nk == "auth-user-pass" {

@@ -8,6 +8,8 @@ import org.json.JSONObject
 data class Node(val name: String, val type: String, val cc: String, val raw: JSONObject) {
     val server: String get() = raw.optJSONObject("Fields")?.optString("server") ?: ""
     val port: String get() = raw.optJSONObject("Fields")?.opt("port")?.toString() ?: ""
+    /** The subscription wants this node dialed through another one (its dialer-proxy). */
+    val front: String get() = raw.optString("front")
 
     companion object {
         fun from(o: JSONObject) = Node(

@@ -161,8 +161,13 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
                 val nodes = subs.firstOrNull { it.id == settings.subId }?.nodes.orEmpty()
                 GlassCard(onClick = if (!active) ({ pick = true }) else null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val needFront = nodes.firstOrNull { it.name == settings.nodeName }?.front?.isNotEmpty() == true
                         Text("前置节点", color = cs.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        Text(settings.subVia.ifEmpty { "无（直连）" }, color = cs.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            settings.subVia.ifEmpty { if (needFront) "需要选择" else "无（直连）" },
+                            color = if (settings.subVia.isEmpty() && needFront) cs.error else cs.onSurface,
+                            fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                        )
                         if (!active) Icon(Icons.Rounded.ChevronRight, null, tint = cs.onSurfaceVariant)
                     }
                 }
@@ -178,8 +183,8 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
                                     Text("无（直连）", Modifier.fillMaxWidth().clickable { vm.update { it.copy(subVia = "") }; pick = false }.padding(vertical = 12.dp),
                                         color = if (settings.subVia.isEmpty()) cs.primary else cs.onSurface)
                                 }
-                                items(nodes.filter { it.name != settings.nodeName }.size) { i ->
-                                    val n = nodes.filter { it.name != settings.nodeName }[i]
+                                items(nodes.filter { it.name != settings.nodeName && it.front.isEmpty() }.size) { i ->
+                                    val n = nodes.filter { it.name != settings.nodeName && it.front.isEmpty() }[i]
                                     Text("${flagOf(n.cc)} ${n.name}", Modifier.fillMaxWidth().clickable { vm.update { it.copy(subVia = n.name) }; pick = false }.padding(vertical = 12.dp),
                                         color = if (settings.subVia == n.name) cs.primary else cs.onSurface)
                                 }

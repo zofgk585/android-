@@ -485,6 +485,9 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 			return nil, o, errors.New("没有选择节点")
 		}
 		o.connMode = "subscription"
+		if sp.Node.Front != "" && (sp.Via == nil || sp.Via.Name == "") {
+			return nil, o, fmt.Errorf("该节点在订阅里需要经「%s」中转，请先在首页选择前置节点", sp.Node.Front)
+		}
 		if sp.Node.Type == "openvpn" {
 			// Same keepalive/handshake budget the VPN Gate exit gets: without a
 			// handshake-timeout the handshake shares the 5s dial deadline and a
