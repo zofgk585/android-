@@ -19,6 +19,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/xhwarp/warp-client/internal/cache"
 	"io"
 	"net"
 	"net/http"
@@ -128,6 +129,8 @@ func runSky(args []string) int {
 		return skyVPNGateTest(ctx, rest)
 	case "run":
 		return skyRun(ctx, rest)
+	case "clear-cache":
+		return skyClearCache(rest)
 	}
 	return skyFail(fmt.Errorf("sky: unknown subcommand %q", sub))
 }
@@ -1200,5 +1203,69 @@ func skyFreeLocalPort() int {
 			return port
 		}
 	}
+	return 0
+}
+
+// skyClearCache drops stale node caches so the next update fetches fresh data.
+// It never touches the WARP account or the user's choices.
+//
+//	-what warp     scan results (all protocols, or -p one)
+//	-what vpngate  the cached VPN Gate relay list
+//	-what core     mihomo cache.db files (stale fake-ip / selection state)
+func skyClearCache(args []string) int {
+	fs := flag.NewFlagSet("clear-cache", flag.ContinueOnError)
+	what := fs.String("what", "", "")
+	proto := fs.String("p", "", "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	removed := 0
+	switch *what {
+	case "warp":
+		protos := []string{protoAWG, "wg", "masque", "masque-h2"}
+		if *proto != "" {
+			protos = []string{*proto}
+		}
+		store, err := cache.Open(cache.Options{TTL: scanTTL})
+		if err != nil {
+			return skyFail(err)
+		}
+		for _, p := range protos {
+			o, err := skyOptions(p)
+			if err != nil {
+				continue
+			}
+			for _, v6 := range []bool{false, true} {
+				if err := store.Delete(scanCacheKey(scanKeyFor(o), v6)); err == nil {
+					removed++
+				}
+			}
+		}
+	case "vpngate":
+		p, err := vpnGateCachePath()
+		if err != nil {
+			return skyFail(err)
+		}
+		if os.Remove(p) == nil {
+			removed++
+		}
+	case "core":
+		home, err := appDir()
+		if err != nil {
+			return skyFail(err)
+		}
+		ents, _ := os.ReadDir(home)
+		for _, e := range ents {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "sky") {
+				continue
+			}
+			if os.Remove(filepath.Join(home, e.Name(), "cache.db")) == nil {
+				removed++
+			}
+		}
+	default:
+		return skyFail(fmt.Errorf("clear-cache: unknown -what %q", *what))
+	}
+	skyEmit("cleared", map[string]any{"what": *what, "removed": removed})
 	return 0
 }

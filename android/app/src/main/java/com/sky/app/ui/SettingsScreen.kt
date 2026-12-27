@@ -26,6 +26,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -90,6 +93,19 @@ fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, open: (String) -> Unit
                 }
                 Divider()
                 SwitchRow("隐藏不可用节点", "", s.hideDead) { v -> vm.update { it.copy(hideDead = v) } }
+                Divider()
+                var confirm by remember { mutableStateOf(false) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("节点缓存", color = cs.onSurface, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    ActionButton("全部清除并更新", Icons.Rounded.CleaningServices, enabled = busy.isEmpty()) { confirm = true }
+                }
+                if (confirm) AlertDialog(
+                    onDismissRequest = { confirm = false },
+                    title = { Text("清除全部节点缓存") },
+                    text = { Text("清除订阅、WARP 端点、VPN Gate 的缓存和测速结果，然后重新获取。已选节点不变。") },
+                    confirmButton = { TextButton(onClick = { confirm = false; vm.clearAllCaches() }) { Text("清除") } },
+                    dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+                )
             }
         }
 

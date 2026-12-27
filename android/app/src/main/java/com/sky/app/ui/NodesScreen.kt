@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
@@ -101,6 +102,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.warpSection(vm: MainV
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ActionButton("扫描端点", Icons.Rounded.Radar, Modifier.weight(1f), enabled = !locked) { vm.scan() }
+            ActionButton("清缓存", Icons.Rounded.CleaningServices, Modifier.weight(1f), enabled = !locked) { vm.clearWarpCache() }
             ActionButton("WARP 账号", Icons.Rounded.Person, Modifier.weight(1f), enabled = !locked) { showReg = true }
         }
     }
@@ -179,6 +181,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: Ma
             ActionButton("刷新", Icons.Rounded.Refresh, Modifier.weight(1f), enabled = !locked) { vm.fetchVPNGate(true) }
             ActionButton("测可用", Icons.Rounded.Speed, Modifier.weight(1f), enabled = !locked) { vm.testVPNGate(Repo.TestScope.OK) }
             ActionButton("测全部", Icons.Rounded.NetworkCheck, Modifier.weight(1f), enabled = !locked) { vm.testVPNGate(Repo.TestScope.ALL) }
+            ActionButton("清缓存", Icons.Rounded.CleaningServices, Modifier.weight(1f), enabled = !locked) { vm.clearVPNGateCache() }
         }
         Spacer(Modifier.height(10.dp))
         val shown = list.filter { n ->
@@ -252,7 +255,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ActionButton("测可用", Icons.Rounded.Speed, Modifier.weight(1f)) { vm.pingSub(sub.id, true) }
                         ActionButton("测全部", Icons.Rounded.NetworkCheck, Modifier.weight(1f)) { vm.pingSub(sub.id, false) }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ActionButton("更新", Icons.Rounded.Refresh, Modifier.weight(1f)) { vm.refreshSub(sub.id) }
+                        ActionButton("清缓存", Icons.Rounded.CleaningServices, Modifier.weight(1f), enabled = !locked || settings.subId != sub.id) { vm.clearSubCache(sub.id) }
                         ActionButton("删除", Icons.Rounded.Delete, Modifier.weight(1f), enabled = !locked || settings.subId != sub.id) { vm.deleteSub(sub.id) }
                     }
                     if (expanded) {

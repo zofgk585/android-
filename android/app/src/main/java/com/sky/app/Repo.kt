@@ -105,6 +105,63 @@ object Repo {
         return false
     }
 
+    // ---- Cache clearing: drop stale data, then fetch it again. Never changes a selection. ----
+
+    private fun connected(): Boolean = VpnState.session.value.phase.let { it != Phase.IDLE }
+
+    private suspend fun clearCoreCache() {
+        if (!connected()) Engine.call(app, "clear-cache", "-what", "core") { VpnState.log(it) }
+    }
+
+    fun clearWarpCache() = launchOp {
+        val proto = _settings.value.proto
+        _busy.value = "清除 ${protoLabel(proto)} 端点缓存…"
+        Engine.call(app, "clear-cache", "-what", "warp", "-p", proto) { VpnState.log(it) }
+        prefs.saveEndpoints(proto, emptyList())
+        _endpoints.value = emptyList()
+        clearCoreCache()
+        VpnState.log("已清除 $proto 端点缓存，重新扫描")
+        doScan()
+    }
+
+    fun clearVPNGateCache() = launchOp { doClearVPNGate() }
+
+    private suspend fun doClearVPNGate() {
+        _busy.value = "清除 VPN Gate 缓存…"
+        Engine.call(app, "clear-cache", "-what", "vpngate") { VpnState.log(it) }
+        prefs.saveVPNGate(emptyList())
+        _vpngate.value = emptyList()
+        VpnState.log("已清除 VPN Gate 缓存，重新获取")
+        if (doFetchVPNGate(true) && carrierArgs() != null) doTestVPNGate(TestScope.TOP)
+    }
+
+    fun clearSubCache(id: String) = launchOp { doClearSub(id) }
+
+    private suspend fun doClearSub(id: String) {
+        val s = _subs.value.firstOrNull { it.id == id } ?: return
+        _busy.value = "清除「${s.name}」缓存…"
+        val m = _pings.value.filterKeys { !it.startsWith("$id/") }
+        _pings.value = m
+        prefs.savePings(m)
+        clearCoreCache()
+        VpnState.log("已清除订阅「${s.name}」缓存，重新获取")
+        if (!doFetchSub(s.id, s.name, s.url, s.via)) {
+            _toast.value = "缓存已清除，但更新失败，保留原节点：" + _toast.value.removePrefix("订阅失败：").take(80)
+        }
+    }
+
+    fun clearAllCaches() = launchOp {
+        _busy.value = "清除全部缓存…"
+        Engine.call(app, "clear-cache", "-what", "warp") { VpnState.log(it) }
+        listOf("awg", "wg", "masque", "masque-h2").forEach { prefs.saveEndpoints(it, emptyList()) }
+        _endpoints.value = emptyList()
+        clearCoreCache()
+        _subs.value.toList().forEach { doClearSub(it.id) }
+        doClearVPNGate()
+        doScan()
+        _toast.value = "全部缓存已清除并重新获取"
+    }
+
     fun selectedNode(): Node? {
         val s = _settings.value
         return _subs.value.firstOrNull { it.id == s.subId }?.nodes?.firstOrNull { it.name == s.nodeName }
