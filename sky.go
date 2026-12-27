@@ -485,6 +485,22 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 			return nil, o, errors.New("没有选择节点")
 		}
 		o.connMode = "subscription"
+		if sp.Node.Type == "openvpn" {
+			// Same keepalive/handshake budget the VPN Gate exit gets: without a
+			// handshake-timeout the handshake shares the 5s dial deadline and a
+			// slow server never links.
+			n := sp.Node
+			n.Fields = map[string]any{}
+			for k, v := range sp.Node.Fields {
+				n.Fields[k] = v
+			}
+			for k, v := range map[string]any{"handshake-timeout": openvpnHandshakeTimeout, "ping": openvpnPingInterval, "ping-restart": openvpnPingRestart} {
+				if _, ok := n.Fields[k]; !ok {
+					n.Fields[k] = v
+				}
+			}
+			sp.Node = n
+		}
 		o.customProxies = []ProxySpec{sp.Node}
 		o.activeProxy = sp.Node.Name
 		if sp.Via != nil && sp.Via.Name != "" && sp.Via.Name != sp.Node.Name {
@@ -608,9 +624,13 @@ func skyRun(ctx context.Context, args []string) int {
 		extra = append(extra, f)
 	}
 
+	if n := skyKillStaleCores(sp.CorePath, work); n > 0 {
+		skyEmit("log", map[string]any{"msg": fmt.Sprintf("清理了 %d 个残留核心进程", n)})
+	}
 	coreCtx, coreCancel := context.WithCancel(context.Background())
 	defer coreCancel()
 	cmd := exec.CommandContext(coreCtx, sp.CorePath, "-d", work, "-f", filepath.Join(work, "config.yaml"))
+	skyPrepareCore(cmd)
 	cmd.ExtraFiles = extra
 	stdout, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
@@ -674,12 +694,22 @@ func skyRun(ctx context.Context, args []string) int {
 		case <-time.After(1500 * time.Millisecond):
 		}
 	}
+	if sp.VPNGate == nil && sp.Mode == "sub" && sp.Node.Type == "openvpn" {
+		skyEmit("log", map[string]any{"msg": "等待 OpenVPN 节点握手（最长 35 秒）…"})
+		if err := skyWaitOpenVPN(ctx, o.apiPort, sp.Node.Name, 35*time.Second, authFailed, coreDone); err != nil {
+			stopCore()
+			msg := strings.ReplaceAll(err.Error(), "该 VPN Gate 中继拒绝认证（AUTH_FAILED），请手动换一个中继", "节点拒绝认证（AUTH_FAILED）：账号被服务器拒绝或已在别处登录")
+			skyEmit("unavailable", map[string]any{"reason": msg, "first": true})
+			skyEmit("disconnected", map[string]any{"reason": "首次验证失败，未连接"})
+			return 3
+		}
+	}
 	if sp.VPNGate != nil {
 		// An OpenVPN relay through WARP needs 5-30s to link. Wait for the real
 		// handshake before the first data-plane check, and stop at once on a
 		// definitive AUTH_FAILED. The relay is never swapped for another one.
 		skyEmit("log", map[string]any{"msg": "等待 VPN Gate 中继握手（最长 35 秒）…"})
-		if err := skyWaitOpenVPN(ctx, o.apiPort, 35*time.Second, authFailed, coreDone); err != nil {
+		if err := skyWaitOpenVPN(ctx, o.apiPort, mihomoOpenVPNName, 35*time.Second, authFailed, coreDone); err != nil {
 			stopCore()
 			skyEmit("unavailable", map[string]any{"reason": err.Error(), "first": true})
 			skyEmit("disconnected", map[string]any{"reason": "首次验证失败，未连接"})
@@ -974,7 +1004,7 @@ func skyVPNGate(ctx context.Context, args []string) int {
 	return 0
 }
 
-func skyWaitOpenVPN(ctx context.Context, apiPort int, window time.Duration, auth <-chan string, coreDone <-chan error) error {
+func skyWaitOpenVPN(ctx context.Context, apiPort int, proxyName string, window time.Duration, auth <-chan string, coreDone <-chan error) error {
 	deadline := time.Now().Add(window)
 	start := time.Now()
 	type res struct {
@@ -988,7 +1018,7 @@ func skyWaitOpenVPN(ctx context.Context, apiPort int, window time.Duration, auth
 		}
 		ch := make(chan res, 1)
 		go func(t time.Duration) {
-			ms, err := proxyDelayMS(ctx, apiPort, mihomoOpenVPNName, t)
+			ms, err := proxyDelayMS(ctx, apiPort, proxyName, t)
 			ch <- res{ms, err}
 		}(remain)
 		select {
