@@ -85,6 +85,8 @@ data class Settings(
     val autoMode: String = "interval",     // interval | usage | open
     val autoHours: Int = 4,
     val hideDead: Boolean = false,         // hide nodes whose last test failed
+    val appMode: String = "off",           // off | exclude | include
+    val apps: Set<String> = emptySet(),    // package names for the per-app mode
 )
 
 class Prefs(context: Context) {
@@ -112,6 +114,8 @@ class Prefs(context: Context) {
         autoMode = sp.getString("autoMode", "interval")!!,
         autoHours = sp.getInt("autoHours", 4),
         hideDead = sp.getBoolean("hideDead", false),
+        appMode = sp.getString("appMode", "off")!!,
+        apps = sp.getStringSet("apps", emptySet())!!.toSet(),
     )
 
     fun save(s: Settings) {
@@ -127,6 +131,7 @@ class Prefs(context: Context) {
             .putBoolean("warpV6", s.warpV6)
             .putBoolean("autoUpdate", s.autoUpdate).putString("autoMode", s.autoMode)
             .putInt("autoHours", s.autoHours).putBoolean("hideDead", s.hideDead)
+            .putString("appMode", s.appMode).putStringSet("apps", s.apps)
             .apply()
     }
 

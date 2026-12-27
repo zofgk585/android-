@@ -66,7 +66,7 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
     val busy by vm.busy.collectAsStateWithLifecycle()
     val toast by vm.toast.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var showLogs by rememberSaveable { mutableStateOf(false) }
+    var subPage by rememberSaveable { mutableStateOf("") }
 
     SkyBackground {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -83,7 +83,11 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
                     when (t) {
                         0 -> HomeScreen(vm, pad, onConnect) { tab = 1 }
                         1 -> NodesScreen(vm, pad)
-                        else -> if (showLogs) LogsScreen(pad) { showLogs = false } else SettingsScreen(vm, pad) { showLogs = true }
+                        else -> when (subPage) {
+                            "logs" -> LogsScreen(pad) { subPage = "" }
+                            "apps" -> AppsScreen(vm, pad) { subPage = "" }
+                            else -> SettingsScreen(vm, pad) { subPage = it }
+                        }
                     }
                 }
             }
@@ -108,7 +112,7 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
                         .weight(1f)
                         .clip(RoundedCornerShape(24.dp))
                         .background(if (sel) cs.primary.copy(alpha = 0.16f) else androidx.compose.ui.graphics.Color.Transparent)
-                        .clickable { tab = i; showLogs = false }
+                        .clickable { tab = i; subPage = "" }
                         .padding(vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.ReceiptLong
@@ -44,7 +45,7 @@ import com.sky.app.BuildConfigShim
 import com.sky.app.MainViewModel
 
 @Composable
-fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, openLogs: () -> Unit) {
+fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, open: (String) -> Unit) {
     val s by vm.settings.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
@@ -121,6 +122,21 @@ fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, openLogs: () -> Unit) 
                 Label("IPv6")
                 Segmented(listOf("block" to "拦截", "warp" to "经 WARP"), if (s.warpV6) "warp" else "block") { v -> vm.update { it.copy(warpV6 = v == "warp") } }
                 Divider()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("分应用代理", color = cs.onSurface, fontWeight = FontWeight.Medium)
+                        Text(
+                            when (s.appMode) {
+                                "exclude" -> "${s.apps.size} 个应用不走代理"
+                                "include" -> "仅 ${s.apps.size} 个应用走代理"
+                                else -> "关闭"
+                            },
+                            color = cs.onSurfaceVariant, fontSize = 12.sp,
+                        )
+                    }
+                    ActionButton("选择应用", Icons.Rounded.Apps) { open("apps") }
+                }
+                Divider()
                 var dns by remember { mutableStateOf(s.dns) }
                 OutlinedTextField(
                     dns, { dns = it; vm.update { st -> st.copy(dns = it) } },
@@ -147,7 +163,7 @@ fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, openLogs: () -> Unit) 
         item {
             SectionTitle("其他")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionButton("日志", Icons.Rounded.ReceiptLong, Modifier.weight(1f)) { openLogs() }
+                ActionButton("日志", Icons.Rounded.ReceiptLong, Modifier.weight(1f)) { open("logs") }
                 ActionButton("电池优化", Icons.Rounded.BatterySaver, Modifier.weight(1f)) {
                     val pm = ctx.getSystemService(PowerManager::class.java)
                     if (!pm.isIgnoringBatteryOptimizations(ctx.packageName)) {

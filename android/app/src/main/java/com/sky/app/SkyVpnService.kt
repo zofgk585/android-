@@ -64,8 +64,23 @@ class SkyVpnService : VpnService() {
         VpnState.update { Session(phase = Phase.CONNECTING, stage = "建立 VPN 接口", node = nodeLabel) }
         VpnState.log("开始连接：$nodeLabel")
 
+        val appMode = spec.optString("app_mode", "off")
+        val apps = spec.optJSONArray("apps")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
+            .filter { it != packageName }
         val pfd = try {
-            Builder()
+            val b = Builder()
+            if (appMode == "include" && apps.isNotEmpty()) {
+                // Only the chosen apps use the tunnel; everything else (Sky included) goes direct.
+                apps.forEach { runCatching { b.addAllowedApplication(it) } }
+                VpnState.log("分应用：仅代理 ${apps.size} 个应用")
+            } else {
+                b.addDisallowedApplication(packageName) // the core's own traffic goes out directly
+                if (appMode == "exclude") {
+                    apps.forEach { runCatching { b.addDisallowedApplication(it) } }
+                    VpnState.log("分应用：${apps.size} 个应用不走代理")
+                }
+            }
+            b
                 .setSession("Sky")
                 .setMtu(spec.optInt("mtu", 1280).takeIf { it > 0 } ?: 1280)
                 .addAddress("198.18.0.1", 30)
@@ -73,7 +88,6 @@ class SkyVpnService : VpnService() {
                 .addAddress("fdfe:dcba:9876::1", 126)
                 .addRoute("::", 0)
                 .addDnsServer("198.18.0.2")
-                .addDisallowedApplication(packageName) // the core's own traffic goes out directly
                 .establish()
         } catch (e: Exception) {
             null

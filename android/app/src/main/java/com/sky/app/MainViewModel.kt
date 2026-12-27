@@ -55,6 +55,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .put("api_port", 17891)
             .put("warp_v6", s.warpV6)
         if (s.dns.isNotBlank()) spec.put("dns", s.dns)
+        if (s.appMode != "off" && s.apps.isNotEmpty()) {
+            spec.put("app_mode", s.appMode).put("apps", org.json.JSONArray(s.apps.toList()))
+        }
         val label: String
         if (s.mode == "sub") {
             val sub = subs.value.firstOrNull { it.id == s.subId } ?: return null to "先选一个订阅节点"
