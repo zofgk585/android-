@@ -27,9 +27,12 @@ data class Subscription(
     val url: String,
     val nodes: List<Node>,
     val updatedAt: Long,
+    /** Node this subscription is fetched through (raw node JSON), or null for auto. */
+    val via: JSONObject? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("name", name); put("url", url); put("updatedAt", updatedAt)
+        if (via != null) put("via", via)
         put("nodes", JSONArray().apply { nodes.forEach { put(it.raw) } })
     }
 
@@ -37,7 +40,7 @@ data class Subscription(
         fun from(o: JSONObject): Subscription {
             val arr = o.optJSONArray("nodes") ?: JSONArray()
             val nodes = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }
-            return Subscription(o.optString("id"), o.optString("name"), o.optString("url"), nodes, o.optLong("updatedAt"))
+            return Subscription(o.optString("id"), o.optString("name"), o.optString("url"), nodes, o.optLong("updatedAt"), o.optJSONObject("via"))
         }
     }
 }

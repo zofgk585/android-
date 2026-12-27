@@ -196,7 +196,7 @@ var intFields = map[string]bool{
 	"cwnd": true, "heartbeat-interval": true, "hop-interval": true,
 	"request-timeout": true, "max-udp-relay-packet-size": true,
 	"persistent-keepalive": true,
-	"ping": true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
+	"ping":                 true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
 }
 
 // 需要布尔化的字段。
@@ -706,20 +706,119 @@ func isBlockedIP(ip net.IP) bool {
 	return false
 }
 
-func checkHostSafe(ctx context.Context, host string) error {
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return fmt.Errorf("fetch subscription: resolve %q: %w", host, err)
+// subFetchProxy, when set, is the HTTP proxy every subscription fetch goes
+// through (a running Sky session, or a throwaway core on a node the user
+// picked). The proxy resolves the host itself, so no local DNS check applies.
+var subFetchProxy string
+
+// isFakeIP reports addresses another proxy app (FlClash/Clash/mihomo fake-ip)
+// hands out from its own DNS. They are not LAN hosts: dialing one goes through
+// that app's tunnel, which is how the user's other client reaches the host.
+func isFakeIP(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
 	}
-	if len(ips) == 0 {
-		return fmt.Errorf("fetch subscription: no ip for %q", host)
+	if len(ip) == net.IPv6len {
+		return ip[0] == 0xfd && ip[1] == 0xfe && ip[2] == 0xdc && ip[3] == 0xba && ip[4] == 0x98 && ip[5] == 0x76
 	}
-	for _, ip := range ips {
-		if isBlockedIP(ip.IP) {
-			return fmt.Errorf("fetch subscription: host %q resolves to blocked address %s", host, ip.IP)
+	return false
+}
+
+// dohLookup asks public DNS-over-HTTPS resolvers (by IP, so system DNS is not
+// involved) for the host's real A records.
+func dohLookup(ctx context.Context, host string) []net.IP {
+	client := &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	urls := []string{
+		"https://223.5.5.5/resolve?type=1&name=",
+		"https://1.1.1.1/dns-query?type=A&name=",
+		"https://8.8.8.8/resolve?type=1&name=",
+	}
+	for _, base := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+url.QueryEscape(host), nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		var out struct {
+			Answer []struct {
+				Type int    `json:"type"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+		var ips []net.IP
+		for _, a := range out.Answer {
+			if a.Type != 1 {
+				continue
+			}
+			if ip := net.ParseIP(strings.TrimSpace(a.Data)); ip != nil && !isBlockedIP(ip) && !isFakeIP(ip) {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) > 0 {
+			return ips
 		}
 	}
 	return nil
+}
+
+// subResolve returns the addresses a subscription fetch may dial. Real public
+// addresses win; when the system resolver only answers with another proxy
+// app's fake-ip, the real address comes from DoH, and failing that the fake-ip
+// itself is dialed (the other app's tunnel carries it). LAN/loopback answers
+// are still refused.
+func subResolve(ctx context.Context, host string) ([]net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedIP(ip) && !isFakeIP(ip) {
+			return nil, fmt.Errorf("fetch subscription: host %q is a blocked address", host)
+		}
+		return []net.IP{ip}, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	var real, fake []net.IP
+	var blocked net.IP
+	for _, a := range addrs {
+		switch {
+		case isFakeIP(a.IP):
+			fake = append(fake, a.IP)
+		case isBlockedIP(a.IP):
+			blocked = a.IP
+		default:
+			real = append(real, a.IP)
+		}
+	}
+	if len(real) > 0 {
+		return real, nil
+	}
+	if doh := dohLookup(ctx, host); len(doh) > 0 {
+		return doh, nil
+	}
+	if len(fake) > 0 {
+		return fake, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("fetch subscription: resolve %q: %w", host, err)
+	}
+	if blocked != nil {
+		return nil, fmt.Errorf("fetch subscription: host %q resolves to blocked address %s", host, blocked)
+	}
+	return nil, fmt.Errorf("fetch subscription: no ip for %q", host)
+}
+
+func checkHostSafe(ctx context.Context, host string) error {
+	if subFetchProxy != "" {
+		return nil
+	}
+	_, err := subResolve(ctx, host)
+	return err
 }
 
 // FetchSubscription 仅允许 http/https，带超时、UA、2MB 限流与 SSRF 防护。
@@ -752,6 +851,9 @@ func FetchSubscription(ctx context.Context, rawURL string, timeout time.Duration
 			// speaks HTTP CONNECT, so the same port works as an HTTP proxy.
 			// Without a session the fetch stays direct.
 			Proxy: func(*http.Request) (*url.URL, error) {
+				if subFetchProxy != "" {
+					return url.Parse(subFetchProxy)
+				}
 				st, serr := loadState()
 				if serr != nil || !st.Connected || !st.SubMode || st.MixedPort <= 0 {
 					return nil, nil
@@ -766,21 +868,25 @@ func FetchSubscription(ctx context.Context, rawURL string, timeout time.Duration
 				if e != nil {
 					return nil, e
 				}
-				ips, e := net.DefaultResolver.LookupIPAddr(dctx, h)
+				if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+					// Only the local proxy (a Sky session or a carrier core) is
+					// dialed on loopback; the URL's own host never gets here
+					// because checkHostSafe refuses loopback targets.
+					d := &net.Dialer{Timeout: timeout}
+					return d.DialContext(dctx, network, addr)
+				}
+				ips, e := subResolve(dctx, h)
 				if e != nil {
 					return nil, e
 				}
 				var chosen, v6 net.IP
 				for _, ip := range ips {
-					if isBlockedIP(ip.IP) {
-						continue
-					}
-					if ip.IP.To4() != nil {
-						chosen = ip.IP
+					if ip.To4() != nil {
+						chosen = ip
 						break
 					}
 					if v6 == nil {
-						v6 = ip.IP
+						v6 = ip
 					}
 				}
 				if chosen == nil {

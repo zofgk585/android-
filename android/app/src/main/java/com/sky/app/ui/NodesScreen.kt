@@ -29,6 +29,11 @@ import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
+import com.sky.app.Node
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -220,7 +225,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
         var show by remember { mutableStateOf(false) }
         Spacer(Modifier.height(2.dp))
         ActionButton("导入订阅 / 节点链接", Icons.Rounded.Add, Modifier.fillMaxWidth()) { show = true }
-        if (show) AddSubDialog(onDismiss = { show = false }) { name, url -> show = false; vm.addSubscription(name, url) }
+        if (show) AddSubDialog(vm, onDismiss = { show = false }) { name, url, via -> show = false; vm.addSubscription(name, url, via) }
     }
     item {
         val subs by vm.subs.collectAsStateWithLifecycle()
@@ -239,7 +244,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(sub.name, color = cs.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${sub.nodes.size} 个节点" + if (okCount > 0) " · $okCount 可用" else "", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                            Text("${sub.nodes.size} 个节点" + (if (okCount > 0) " · $okCount 可用" else "") + (sub.via?.let { " · 经 " + it.optString("Name") } ?: ""), maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant, fontSize = 12.sp)
                         }
                         Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = cs.onSurfaceVariant)
                     }
@@ -271,10 +276,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
 }
 
 @Composable
-private fun AddSubDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
+private fun AddSubDialog(vm: MainViewModel, onDismiss: () -> Unit, onAdd: (String, String, Node?) -> Unit) {
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
+    var via by remember { mutableStateOf<Node?>(null) }
+    var pick by remember { mutableStateOf(false) }
+    val subs by vm.subs.collectAsStateWithLifecycle()
+    // Only nodes that dial out on their own can carry the fetch.
+    val carriers = remember(subs) { subs.flatMap { it.nodes }.filter { it.front.isEmpty() } }
     val clip = LocalClipboardManager.current
+    val cs = MaterialTheme.colorScheme
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("导入订阅") },
@@ -287,9 +298,23 @@ private fun AddSubDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit)
                         IconButton(onClick = { clip.getText()?.text?.let { url = it } }) { Icon(Icons.Rounded.ContentPaste, "粘贴") }
                     },
                 )
+                Column {
+                    Text("获取方式", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                    Box {
+                        TextButton(onClick = { pick = true }, enabled = carriers.isNotEmpty()) {
+                            Text(via?.let { "经节点：${it.name}" } ?: "自动（已连接时经当前连接）", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        DropdownMenu(expanded = pick, onDismissRequest = { pick = false }, modifier = Modifier.heightIn(max = 360.dp)) {
+                            DropdownMenuItem(text = { Text("自动") }, onClick = { via = null; pick = false })
+                            carriers.forEach { n ->
+                                DropdownMenuItem(text = { Text(n.name, maxLines = 1) }, onClick = { via = n; pick = false })
+                            }
+                        }
+                    }
+                }
             }
         },
-        confirmButton = { TextButton(enabled = url.isNotBlank(), onClick = { onAdd(name, url) }) { Text("导入") } },
+        confirmButton = { TextButton(enabled = url.isNotBlank(), onClick = { onAdd(name, url, via) }) { Text("导入") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }

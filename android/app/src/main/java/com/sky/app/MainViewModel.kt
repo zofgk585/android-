@@ -28,7 +28,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun fetchVPNGate(refresh: Boolean) = Repo.fetchVPNGate(refresh)
     fun testVPNGate(sel: Repo.TestScope) = Repo.testVPNGate(sel)
     fun pinVPNGate(node: JSONObject?) = Repo.pinVPNGate(node)
-    fun addSubscription(name: String, url: String) = Repo.addSubscription(name, url)
+    fun addSubscription(name: String, url: String, via: Node? = null) = Repo.addSubscription(name, url, via)
     fun refreshSub(id: String) = Repo.refreshSub(id)
     fun deleteSub(id: String) = Repo.deleteSub(id)
     fun pingSub(id: String, onlyOk: Boolean) = Repo.pingSub(id, onlyOk)
@@ -51,7 +51,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .put("ip_interval", s.ipInterval)
             .put("fail_limit", s.failLimit)
             .put("mtu", 1280)
-            .put("mixed_port", 17890)
+            .put("mixed_port", SESSION_MIXED_PORT)
             .put("api_port", 17891)
             .put("warp_v6", s.warpV6)
         if (s.dns.isNotBlank()) spec.put("dns", s.dns)
@@ -104,6 +104,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ctx().startService(i)
     }
 }
+
+/** The live session's local HTTP/SOCKS port (also used to fetch subscriptions while connected). */
+const val SESSION_MIXED_PORT = 17890
 
 fun protoLabel(p: String) = when (p) {
     "awg" -> "AmneziaWG"

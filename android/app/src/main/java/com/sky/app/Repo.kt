@@ -255,11 +255,11 @@ object Repo {
 
     // ---- Subscriptions ----
 
-    fun addSubscription(name: String, url: String) = launchOp { doFetchSub(null, name, url) }
+    fun addSubscription(name: String, url: String, via: Node? = null) = launchOp { doFetchSub(null, name, url, via?.raw) }
 
     fun refreshSub(id: String) {
         val s = _subs.value.firstOrNull { it.id == id } ?: return
-        launchOp { doFetchSub(s.id, s.name, s.url) }
+        launchOp { doFetchSub(s.id, s.name, s.url, s.via) }
     }
 
     fun deleteSub(id: String) {
@@ -268,9 +268,24 @@ object Repo {
         if (_settings.value.subId == id) update { it.copy(subId = "", nodeName = "") }
     }
 
-    private suspend fun doFetchSub(id: String?, name: String, url: String): Boolean {
-        _busy.value = "获取订阅…"
-        val r = Engine.call(app, "sub-fetch", "-url", url.trim(), "-ua", _settings.value.userAgent) { VpnState.log(it) }
+    private suspend fun doFetchSub(id: String?, name: String, url: String, via: JSONObject? = null): Boolean {
+        val args = mutableListOf("sub-fetch", "-url", url.trim(), "-ua", _settings.value.userAgent)
+        val isUrl = url.trim().startsWith("http://", true) || url.trim().startsWith("https://", true)
+        val phase = VpnState.session.value.phase
+        if (isUrl && via != null) {
+            // Fetched through the node the user chose for this subscription.
+            val f = File(app.cacheDir, "fetch-via-node.json")
+            withContext(Dispatchers.IO) { f.writeText(via.toString()) }
+            args += listOf("-via-node", f.absolutePath, "-core", Engine.coreBin(app))
+            _busy.value = "经「${via.optString("Name")}」获取订阅…"
+        } else if (isUrl && (phase == Phase.CONNECTED || phase == Phase.DEGRADED)) {
+            // Sky itself is excluded from its tunnel; go through the live session.
+            args += listOf("-proxy", "http://127.0.0.1:$SESSION_MIXED_PORT")
+            _busy.value = "经当前连接获取订阅…"
+        } else {
+            _busy.value = "获取订阅…"
+        }
+        val r = Engine.call(app, *args.toTypedArray()) { VpnState.log(it) }
         if (r.optString("event") != "nodes") {
             _toast.value = "订阅失败：" + r.optString("msg")
             return false
@@ -279,7 +294,7 @@ object Repo {
         val nodes = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }
         val subId = id ?: UUID.randomUUID().toString().take(8)
         val displayName = name.ifBlank { defaultSubName(url) }
-        val sub = Subscription(subId, displayName, url.trim(), nodes, System.currentTimeMillis())
+        val sub = Subscription(subId, displayName, url.trim(), nodes, System.currentTimeMillis(), via)
         _subs.value = if (id == null) _subs.value + sub else _subs.value.map { if (it.id == id) sub else it }
         prefs.saveSubs(_subs.value)
         val cur = _settings.value
@@ -337,7 +352,7 @@ object Repo {
     fun runAuto() = launchOp {
         VpnState.log("自动更新开始")
         _subs.value.toList().forEach { sub ->
-            doFetchSub(sub.id, sub.name, sub.url)
+            doFetchSub(sub.id, sub.name, sub.url, sub.via)
             doPing(sub.id, onlyOk = false)
         }
         doScan()

@@ -347,15 +347,30 @@ func skySubFetch(ctx context.Context, args []string) int {
 	u := fs.String("url", "", "")
 	ua := fs.String("ua", "clash.meta", "")
 	file := fs.String("file", "", "")
+	proxy := fs.String("proxy", "", "")
+	viaNode := fs.String("via-node", "", "")
+	corePath := fs.String("core", "", "")
 	if err := fs.Parse(args); err != nil {
 		return skyFail(err)
+	}
+	isURL := strings.HasPrefix(strings.ToLower(*u), "http://") || strings.HasPrefix(strings.ToLower(*u), "https://")
+	if isURL && *viaNode != "" {
+		skyLog("经节点获取订阅…")
+		stop, px, err := skyStartCarrier(ctx, *viaNode, *corePath)
+		if err != nil {
+			return skyFail(err)
+		}
+		defer stop()
+		subFetchProxy = px
+	} else if isURL && *proxy != "" {
+		subFetchProxy = *proxy
 	}
 	var raw []byte
 	var err error
 	switch {
 	case *file != "":
 		raw, err = os.ReadFile(*file)
-	case strings.HasPrefix(strings.ToLower(*u), "http://") || strings.HasPrefix(strings.ToLower(*u), "https://"):
+	case isURL:
 		if strings.TrimSpace(*ua) != "" {
 			subscriptionUA = *ua
 		}
@@ -638,7 +653,7 @@ func skyRun(ctx context.Context, args []string) int {
 	stdout, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
 	skyEmit("state", map[string]any{"state": "starting_core"})
-	if err := cmd.Start(); err != nil {
+	if err := skyStartCore(cmd); err != nil {
 		return skyFail(fmt.Errorf("启动核心失败: %w", err))
 	}
 	for _, f := range extra {

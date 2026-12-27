@@ -29,6 +29,9 @@ class SkyVpnService : VpnService() {
     private var nodeLabel = ""
     private var lastUp = 0L
     private var lastDown = 0L
+    private val lock = Any()
+    /** Set once the session has been torn down, so late callbacks cannot revive a stale phase. */
+    private var finished = true
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -58,6 +61,7 @@ class SkyVpnService : VpnService() {
     }
 
     private fun startSession(spec: JSONObject) {
+        synchronized(lock) { finished = false }
         running = true
         userStopped = false
         nodeLabel = spec.optString("label")
@@ -126,6 +130,12 @@ class SkyVpnService : VpnService() {
             return
         }
         engine = p
+        if (synchronized(lock) { finished }) {
+            // The user stopped while we were still starting.
+            p.destroy()
+            engine = null
+            return
+        }
         Thread { runCatching { p.errorStream.bufferedReader().forEachLine { VpnState.log(it) } } }.start()
         Thread {
             runCatching {
@@ -212,36 +222,55 @@ class SkyVpnService : VpnService() {
 
     private fun onEngineExit() {
         engine = null
-        cleanup()
-        VpnState.update { Session(lastError = it.lastError) }
-        running = false
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        finish(null)
     }
 
     private fun fail(msg: String) {
         VpnState.log(msg)
         Notifier.alert(this, "连接失败", msg, withStop = false)
+        finish(msg)
+    }
+
+    /** The one way a session ends: idempotent, whichever path gets here first. */
+    private fun finish(error: String?) {
+        synchronized(lock) {
+            if (finished) return
+            finished = true
+        }
         cleanup()
-        VpnState.update { Session(lastError = msg) }
+        VpnState.update { Session(lastError = error ?: it.lastError) }
         running = false
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
     private fun stopSession(reason: String) {
+        synchronized(lock) {
+            if (finished) {
+                // Nothing is running (or it already ended): never leave the UI on "断开中".
+                VpnState.update { if (it.phase == Phase.DISCONNECTING) Session(lastError = it.lastError) else it }
+                running = false
+                stopSelf()
+                return
+            }
+        }
         VpnState.update { it.copy(phase = Phase.DISCONNECTING) }
         VpnState.log(reason)
+        // Drop the tunnel right away so traffic stops even if the engine is slow to exit.
+        cleanup()
         val p = engine
-        if (p != null) {
-            p.destroy() // SIGTERM: the engine stops the core and exits
-            Thread {
-                Thread.sleep(4000)
-                if (p.isAlive) p.destroyForcibly()
-            }.start()
-        } else {
-            onEngineExit()
+        if (p == null) {
+            finish(null)
+            return
         }
+        p.destroy() // SIGTERM: the engine stops the core and exits
+        Thread {
+            Thread.sleep(3000)
+            if (p.isAlive) p.destroyForcibly()
+            Thread.sleep(2000)
+            // Whatever happened to the engine's pipes, the session is over.
+            finish(null)
+        }.start()
     }
 
     private fun cleanup() {
@@ -262,6 +291,7 @@ class SkyVpnService : VpnService() {
         engine?.destroy()
         cleanup()
         running = false
+        VpnState.update { if (it.phase == Phase.DISCONNECTING) Session(lastError = it.lastError) else it }
         super.onDestroy()
     }
 }

@@ -110,7 +110,7 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) {
-                            if (s.phase == Phase.IDLE) onConnect() else if (s.phase != Phase.DISCONNECTING) vm.stopVpn()
+                            if (s.phase == Phase.IDLE) onConnect() else vm.stopVpn()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
