@@ -58,7 +58,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (s.appMode != "off" && s.apps.isNotEmpty()) {
             spec.put("app_mode", s.appMode).put("apps", org.json.JSONArray(s.apps.toList()))
         }
-        val label: String
+        var label: String
         if (s.mode == "sub") {
             val sub = subs.value.firstOrNull { it.id == s.subId } ?: return null to "先选一个订阅节点"
             val node = sub.nodes.firstOrNull { it.name == s.nodeName } ?: return null to "所选节点已不存在"
