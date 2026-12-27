@@ -15,6 +15,7 @@ class SkyApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Notifier.createChannels(this)
+        Repo.init(this)
     }
 }
 

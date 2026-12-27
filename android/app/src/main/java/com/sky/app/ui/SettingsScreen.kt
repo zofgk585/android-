@@ -13,6 +13,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -35,8 +44,9 @@ import com.sky.app.BuildConfigShim
 import com.sky.app.MainViewModel
 
 @Composable
-fun SettingsScreen(vm: MainViewModel, pad: PaddingValues) {
+fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, openLogs: () -> Unit) {
     val s by vm.settings.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
     val ctx = LocalContext.current
 
@@ -44,135 +54,133 @@ fun SettingsScreen(vm: MainViewModel, pad: PaddingValues) {
         item { ScreenTitle("设置") }
 
         item {
-            SectionTitle("外观")
+            SectionTitle("自动更新")
             GlassCard {
-                SwitchRow("液态玻璃效果", "关闭后使用原始平面主题，更省电", s.glass) { v -> vm.update { it.copy(glass = v) } }
-                Divider()
-                Text("主题", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("跟随系统", s.theme == "system", { vm.update { it.copy(theme = "system") } })
-                    Pill("浅色", s.theme == "light", { vm.update { it.copy(theme = "light") } })
-                    Pill("深色", s.theme == "dark", { vm.update { it.copy(theme = "dark") } })
+                SwitchRow("自动刷新并测试节点", "", s.autoUpdate) { v -> vm.update { it.copy(autoUpdate = v) } }
+                if (s.autoUpdate) {
+                    Divider()
+                    Segmented(
+                        listOf("interval" to "按间隔", "usage" to "按使用时长", "open" to "重新打开时"), s.autoMode,
+                    ) { m -> vm.update { it.copy(autoMode = m) } }
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("时间", color = cs.onSurface, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        var h by remember(s.autoHours) { mutableStateOf(s.autoHours.toString()) }
+                        OutlinedTextField(
+                            h,
+                            { v ->
+                                h = v.filter { it.isDigit() }.take(3)
+                                h.toIntOrNull()?.takeIf { it in 1..720 }?.let { n -> vm.update { it.copy(autoHours = n) } }
+                            },
+                            suffix = { Text("小时") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(130.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    val last = vm.lastAuto()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (last > 0) "上次 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(last)) else "尚未运行",
+                            color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.weight(1f),
+                        )
+                        ActionButton("立即更新", Icons.Rounded.Sync, enabled = busy.isEmpty()) { vm.runAuto() }
+                    }
                 }
+                Divider()
+                SwitchRow("隐藏不可用节点", "", s.hideDead) { v -> vm.update { it.copy(hideDead = v) } }
             }
         }
 
         item {
-            SectionTitle("节点异常策略（不会自动切换节点）")
+            SectionTitle("异常处理")
             GlassCard {
-                Text("节点不可用时", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("仅通知", s.failAction == "notify", { vm.update { it.copy(failAction = "notify") } })
-                    Pill("通知并自动断开", s.failAction == "disconnect", { vm.update { it.copy(failAction = "disconnect") } })
-                }
+                Label("节点不可用")
+                Segmented(listOf("notify" to "仅通知", "disconnect" to "通知并断开"), s.failAction) { v -> vm.update { it.copy(failAction = v) } }
                 Divider()
-                Text("出口 IP 变化时", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("仅通知", s.ipChangeAction == "notify", { vm.update { it.copy(ipChangeAction = "notify") } })
-                    Pill("通知并自动断开", s.ipChangeAction == "disconnect", { vm.update { it.copy(ipChangeAction = "disconnect") } })
-                }
+                Label("出口 IP 变化")
+                Segmented(listOf("notify" to "仅通知", "disconnect" to "通知并断开"), s.ipChangeAction) { v -> vm.update { it.copy(ipChangeAction = v) } }
                 Divider()
-                Text("节点检测间隔", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(5, 10, 20, 30).forEach { v ->
-                        Pill("${v} 秒", s.checkInterval == v, { vm.update { it.copy(checkInterval = v) } })
-                    }
-                }
+                Label("检测间隔")
+                Segmented(listOf(5, 10, 20, 30).map { "$it" to "${it}s" }, s.checkInterval.toString()) { v -> vm.update { it.copy(checkInterval = v.toInt()) } }
                 Divider()
-                Text("连续失败几次判定不可用", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(2, 3, 5).forEach { v ->
-                        Pill("$v 次", s.failLimit == v, { vm.update { it.copy(failLimit = v) } })
-                    }
-                }
+                Label("失败判定次数")
+                Segmented(listOf(2, 3, 5).map { "$it" to "$it 次" }, s.failLimit.toString()) { v -> vm.update { it.copy(failLimit = v.toInt()) } }
                 Divider()
-                Text("出口 IP 检查间隔", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(30, 60, 120).forEach { v ->
-                        Pill("$v 秒", s.ipInterval == v, { vm.update { it.copy(ipInterval = v) } })
-                    }
-                }
+                Label("出口 IP 检查")
+                Segmented(listOf(30, 60, 120).map { "$it" to "${it}s" }, s.ipInterval.toString()) { v -> vm.update { it.copy(ipInterval = v.toInt()) } }
             }
         }
 
         item {
             SectionTitle("路由")
             GlassCard {
-                Text("代理模式", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("全局", s.proxyMode == "global", { vm.update { it.copy(proxyMode = "global") } })
-                    Pill("绕过大陆", s.proxyMode == "bypass", { vm.update { it.copy(proxyMode = "bypass") } })
-                }
-                Text("IPv6", color = cs.onSurface, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 10.dp))
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("拦截（推荐）", !s.warpV6, { vm.update { it.copy(warpV6 = false) } })
-                    Pill("经 WARP 传输", s.warpV6, { vm.update { it.copy(warpV6 = true) } })
-                }
-                Text("拦截：IPv6 连接会被立即拒绝，应用自动改用 IPv4，不会绕过 VPN 泄露。订阅节点模式始终拦截。", color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-                Text("「绕过大陆」需要 geo 数据，初版若缺失会按全局处理。", color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                Label("代理模式")
+                Segmented(listOf("global" to "全局", "bypass" to "绕过大陆"), s.proxyMode) { v -> vm.update { it.copy(proxyMode = v) } }
+                Divider()
+                Label("IPv6")
+                Segmented(listOf("block" to "拦截", "warp" to "经 WARP"), if (s.warpV6) "warp" else "block") { v -> vm.update { it.copy(warpV6 = v == "warp") } }
                 Divider()
                 var dns by remember { mutableStateOf(s.dns) }
                 OutlinedTextField(
                     dns, { dns = it; vm.update { st -> st.copy(dns = it) } },
-                    label = { Text("自定义 DNS（留空用默认）") }, singleLine = true,
+                    label = { Text("自定义 DNS") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
                 var ua by remember { mutableStateOf(s.userAgent) }
                 OutlinedTextField(
                     ua, { ua = it; vm.update { st -> st.copy(userAgent = it) } },
-                    label = { Text("订阅 User-Agent") }, singleLine = true,
+                    label = { Text("订阅 User-Agent") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
         item {
-            SectionTitle("后台与通知")
-            GlassCard(onClick = {
-                val pm = ctx.getSystemService(PowerManager::class.java)
-                if (!pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
-                    runCatching {
-                        ctx.startActivity(
-                            Intent(SysSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                                .setData(Uri.parse("package:${ctx.packageName}")),
-                        )
-                    }
-                }
-            }) {
-                Text("关闭电池优化", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Text("保证后台检测与告警通知及时。小米、华为、OPPO 等还需在系统设置里允许自启动 / 后台运行。", color = cs.onSurfaceVariant, fontSize = 12.sp)
-            }
-            Spacer(Modifier.height(10.dp))
-            GlassCard(onClick = {
-                runCatching {
-                    ctx.startActivity(
-                        Intent(SysSettings.ACTION_APP_NOTIFICATION_SETTINGS)
-                            .putExtra(SysSettings.EXTRA_APP_PACKAGE, ctx.packageName),
-                    )
-                }
-            }) {
-                Text("通知设置", color = cs.onSurface, fontWeight = FontWeight.Medium)
-                Text("「节点告警」通道为高优先级横幅 + 震动，可在这里单独调整。", color = cs.onSurfaceVariant, fontSize = 12.sp)
+            SectionTitle("外观")
+            GlassCard {
+                SwitchRow("液态玻璃", "", s.glass) { v -> vm.update { it.copy(glass = v) } }
+                Divider()
+                Segmented(listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色"), s.theme) { v -> vm.update { it.copy(theme = v) } }
             }
         }
 
         item {
-            SectionTitle("关于")
-            GlassCard {
-                Text("Sky ${BuildConfigShim.versionName(ctx)}", color = cs.onSurface, fontWeight = FontWeight.SemiBold)
-                Text("基于开源项目 xehn（GPL-3.0）移植，内置 mihomo 核心（GPL-3.0）。", color = cs.onSurfaceVariant, fontSize = 12.sp)
-                Spacer(Modifier.height(6.dp))
-                Text(LICENCE_NOTICE, color = cs.error, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            SectionTitle("其他")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("日志", Icons.Rounded.ReceiptLong, Modifier.weight(1f)) { openLogs() }
+                ActionButton("电池优化", Icons.Rounded.BatterySaver, Modifier.weight(1f)) {
+                    val pm = ctx.getSystemService(PowerManager::class.java)
+                    if (!pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
+                        runCatching {
+                            ctx.startActivity(
+                                Intent(SysSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                    .setData(Uri.parse("package:${ctx.packageName}")),
+                            )
+                        }
+                    }
+                }
+                ActionButton("通知", Icons.Rounded.Notifications, Modifier.weight(1f)) {
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(SysSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(SysSettings.EXTRA_APP_PACKAGE, ctx.packageName),
+                        )
+                    }
+                }
             }
         }
+
+        item {
+            Spacer(Modifier.height(10.dp))
+            Text("Sky ${BuildConfigShim.versionName(ctx)} · 基于 xehn / mihomo（GPL-3.0）", color = cs.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
+            Text(LICENCE_NOTICE, color = cs.error, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp, top = 4.dp))
+        }
     }
+}
+
+@Composable
+private fun Label(t: String) {
+    Text(t, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 8.dp))
 }
 
 @Composable
@@ -181,7 +189,7 @@ private fun SwitchRow(title: String, sub: String, checked: Boolean, onChange: (B
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, color = cs.onSurface, fontWeight = FontWeight.Medium)
-            Text(sub, color = cs.onSurfaceVariant, fontSize = 12.sp)
+            if (sub.isNotEmpty()) Text(sub, color = cs.onSurfaceVariant, fontSize = 12.sp)
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }

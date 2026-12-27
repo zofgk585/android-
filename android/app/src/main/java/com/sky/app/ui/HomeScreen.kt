@@ -145,12 +145,9 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
         // Explicit connection mode: WARP endpoints or a subscription node. Only the
         // user changes it; registering through a node never switches it.
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("连接方式", color = cs.onSurfaceVariant, fontSize = 13.sp)
-                Spacer(Modifier.size(4.dp))
-                Pill("WARP", settings.mode == "warp", { if (!active) vm.update { it.copy(mode = "warp") } })
-                Pill("订阅节点", settings.mode == "sub", { if (!active) vm.update { it.copy(mode = "sub") } })
-            }
+            Segmented(
+                listOf("warp" to "WARP", "sub" to "订阅节点"), settings.mode,
+            ) { m -> if (!active) vm.update { it.copy(mode = m) } }
         }
 
         // Current node — tap to choose (only when disconnected; Sky never switches by itself).
@@ -159,15 +156,18 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
             val flag: String
             if (settings.mode == "sub") {
                 val node = subs.firstOrNull { it.id == settings.subId }?.nodes?.firstOrNull { it.name == settings.nodeName }
-                label = node?.name ?: "未选择订阅节点"
+                label = node?.name ?: "未选择节点"
                 flag = flagOf(node?.cc ?: "")
             } else {
-                label = (if (settings.endpoint.isEmpty()) "未选择 WARP 端点" else settings.endpoint) +
-                    (pin?.let { "\n→ VPN Gate ${it.optString("country_short")} ${it.optString("ip")}" } ?: "")
-                flag = "☁️"
+                label = settings.endpoint.ifEmpty { "未选择端点" }
+                flag = "❄️"
             }
             GlassCard(onClick = if (!active) openNodes else null) {
-                Text(if (settings.mode == "sub") "订阅节点（已锁定）" else "WARP · ${protoLabel(settings.proto)}（已锁定）", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                Text(
+                    (if (settings.mode == "sub") "订阅节点" else "WARP · ${protoLabel(settings.proto)}") +
+                        (pin?.let { "  →  ${flagOf(it.optString("country_short"))} ${it.optString("ip")}" } ?: ""),
+                    color = cs.onSurfaceVariant, fontSize = 12.sp,
+                )
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(flag, fontSize = 26.sp)

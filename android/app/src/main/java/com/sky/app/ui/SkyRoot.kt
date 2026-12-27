@@ -24,7 +24,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -36,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -56,7 +56,6 @@ private val tabs = listOf(
     Tab("首页", Icons.Rounded.Home),
     Tab("节点", Icons.Rounded.Hub),
     Tab("设置", Icons.Rounded.Settings),
-    Tab("日志", Icons.Rounded.ReceiptLong),
 )
 
 const val LICENCE_NOTICE = "本软件开源免费，仅供学习交流使用，禁止售卖！"
@@ -67,6 +66,7 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
     val busy by vm.busy.collectAsStateWithLifecycle()
     val toast by vm.toast.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var showLogs by rememberSaveable { mutableStateOf(false) }
 
     SkyBackground {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -83,8 +83,7 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
                     when (t) {
                         0 -> HomeScreen(vm, pad, onConnect) { tab = 1 }
                         1 -> NodesScreen(vm, pad)
-                        2 -> SettingsScreen(vm, pad)
-                        else -> LogsScreen(pad)
+                        else -> if (showLogs) LogsScreen(pad) { showLogs = false } else SettingsScreen(vm, pad) { showLogs = true }
                     }
                 }
             }
@@ -109,7 +108,7 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
                         .weight(1f)
                         .clip(RoundedCornerShape(24.dp))
                         .background(if (sel) cs.primary.copy(alpha = 0.16f) else androidx.compose.ui.graphics.Color.Transparent)
-                        .clickable { tab = i }
+                        .clickable { tab = i; showLogs = false }
                         .padding(vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -147,7 +146,7 @@ fun SkyRoot(vm: MainViewModel, onConnect: () -> Unit) {
             title = { Text("使用须知") },
             text = {
                 Text(
-                    "$LICENCE_NOTICE\n\nSky 基于开源项目 xehn（GPL-3.0）移植。Sky 不会自动切换节点：当前节点不可用或出口 IP 变化时，只会通知你，或按你的设置自动断开。",
+                    "$LICENCE_NOTICE\n\n基于开源项目 xehn（GPL-3.0）。",
                 )
             },
             confirmButton = { TextButton(onClick = { vm.update { it.copy(noticeAccepted = true) } }) { Text("我知道了") } },
@@ -190,3 +189,54 @@ fun Pill(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifie
 
 @Composable
 fun RowSpacer() = Spacer(Modifier.width(8.dp))
+
+/** Equal-width segmented control. */
+@Composable
+fun Segmented(options: List<Pair<String, String>>, selected: String, modifier: Modifier = Modifier, onSelect: (String) -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(cs.onSurface.copy(alpha = 0.06f))
+            .padding(3.dp),
+    ) {
+        options.forEach { (key, label) ->
+            val sel = key == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(if (sel) cs.primary else androidx.compose.ui.graphics.Color.Transparent)
+                    .clickable { onSelect(key) }
+                    .padding(vertical = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label, fontSize = 13.sp, maxLines = 1,
+                    color = if (sel) cs.onPrimary else cs.onSurface,
+                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+/** Compact equal-width action button for button rows. */
+@Composable
+fun ActionButton(text: String, icon: ImageVector, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(cs.primary.copy(alpha = if (enabled) 0.12f else 0.05f))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = if (enabled) cs.primary else cs.onSurfaceVariant, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(text, fontSize = 13.sp, maxLines = 1, color = if (enabled) cs.onSurface else cs.onSurfaceVariant, fontWeight = FontWeight.Medium)
+    }
+}

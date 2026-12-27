@@ -6,6 +6,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -20,7 +24,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sky.app.VpnState
 
 @Composable
-fun LogsScreen(pad: PaddingValues) {
+fun LogsScreen(pad: PaddingValues, onBack: () -> Unit) {
+    androidx.activity.compose.BackHandler(onBack = onBack)
     val logs by VpnState.logs.collectAsStateWithLifecycle()
     val clip = LocalClipboardManager.current
     val cs = MaterialTheme.colorScheme
@@ -28,8 +33,9 @@ fun LogsScreen(pad: PaddingValues) {
         item { ScreenTitle("日志", "${logs.size} 行") }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Pill("复制全部", false, { clip.setText(AnnotatedString(logs.joinToString("\n"))) })
-                Pill("清空", false, { VpnState.clearLogs() })
+                ActionButton("返回", Icons.Rounded.ArrowBack, Modifier.weight(1f)) { onBack() }
+                ActionButton("复制", Icons.Rounded.ContentCopy, Modifier.weight(1f)) { clip.setText(AnnotatedString(logs.joinToString("\n"))) }
+                ActionButton("清空", Icons.Rounded.DeleteSweep, Modifier.weight(1f)) { VpnState.clearLogs() }
             }
             Spacer(Modifier.height(6.dp))
         }

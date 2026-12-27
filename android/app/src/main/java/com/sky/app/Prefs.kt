@@ -81,6 +81,10 @@ data class Settings(
     val userAgent: String = "clash.meta",
     val noticeAccepted: Boolean = false,
     val warpV6: Boolean = false,           // carry IPv6 through WARP; off = refuse IPv6
+    val autoUpdate: Boolean = false,       // periodic refresh + test of every node list
+    val autoMode: String = "interval",     // interval | usage | open
+    val autoHours: Int = 4,
+    val hideDead: Boolean = false,         // hide nodes whose last test failed
 )
 
 class Prefs(context: Context) {
@@ -104,6 +108,10 @@ class Prefs(context: Context) {
         userAgent = sp.getString("userAgent", "clash.meta")!!,
         noticeAccepted = sp.getBoolean("noticeAccepted", false),
         warpV6 = sp.getBoolean("warpV6", false),
+        autoUpdate = sp.getBoolean("autoUpdate", false),
+        autoMode = sp.getString("autoMode", "interval")!!,
+        autoHours = sp.getInt("autoHours", 4),
+        hideDead = sp.getBoolean("hideDead", false),
     )
 
     fun save(s: Settings) {
@@ -117,6 +125,8 @@ class Prefs(context: Context) {
             .putInt("failLimit", s.failLimit).putString("dns", s.dns)
             .putString("userAgent", s.userAgent).putBoolean("noticeAccepted", s.noticeAccepted)
             .putBoolean("warpV6", s.warpV6)
+            .putBoolean("autoUpdate", s.autoUpdate).putString("autoMode", s.autoMode)
+            .putInt("autoHours", s.autoHours).putBoolean("hideDead", s.hideDead)
             .apply()
     }
 
@@ -144,6 +154,20 @@ class Prefs(context: Context) {
     fun saveVPNGatePin(o: JSONObject?) {
         sp.edit().apply { if (o == null) remove("vpngate_pin") else putString("vpngate_pin", o.toString()) }.apply()
     }
+
+    fun loadPings(): Map<String, Long> {
+        val o = runCatching { JSONObject(sp.getString("pings", "{}")!!) }.getOrDefault(JSONObject())
+        return o.keys().asSequence().associateWith { o.optLong(it, -1) }
+    }
+
+    fun savePings(m: Map<String, Long>) {
+        sp.edit().putString("pings", JSONObject().apply { m.forEach { (k, v) -> put(k, v) } }.toString()).apply()
+    }
+
+    fun lastAuto(): Long = sp.getLong("lastAuto", 0)
+    fun markAuto() = sp.edit().putLong("lastAuto", System.currentTimeMillis()).putLong("usage", 0).apply()
+    fun usage(): Long = sp.getLong("usage", 0)
+    fun addUsage(ms: Long) = sp.edit().putLong("usage", usage() + ms).apply()
 
     fun loadEndpoints(proto: String): List<Endpoint> {
         val arr = runCatching { JSONArray(sp.getString("ep_$proto", "[]")) }.getOrDefault(JSONArray())

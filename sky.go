@@ -486,6 +486,13 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 		o.connMode = "subscription"
 		o.customProxies = []ProxySpec{sp.Node}
 		o.activeProxy = sp.Node.Name
+		if sp.VPNGate != nil {
+			if sp.VPNGate.Profile == "" {
+				return nil, o, errors.New("VPN Gate 节点缺少配置，请刷新列表后重新选择")
+			}
+			o.openvpnMode = true
+			o.openvpnNode = sp.VPNGate
+		}
 		cfg, err := renderSubscriptionConfig(o)
 		return cfg, o, err
 	case "warp", "":
@@ -675,6 +682,9 @@ func skyRun(ctx context.Context, args []string) int {
 	label := sp.Endpoint
 	if sp.Mode == "sub" {
 		label = sp.Node.Name
+		if sp.VPNGate != nil {
+			label += " → VPN Gate " + sp.VPNGate.CountryShort + " " + sp.VPNGate.IP
+		}
 	} else if sp.VPNGate != nil {
 		label = sp.Endpoint + " → VPN Gate " + sp.VPNGate.CountryShort + " " + sp.VPNGate.IP
 		st.Country = sp.VPNGate.CountryShort
@@ -991,23 +1001,39 @@ func skyVPNGateTest(ctx context.Context, args []string) int {
 	core := fs.String("core", "", "")
 	ids := fs.String("ids", "", "comma separated relay ids")
 	conc := fs.Int("c", 5, "")
+	nodeFile := fs.String("node", "", "subscription node (ProxySpec JSON) used as the carrier")
 	if err := fs.Parse(args); err != nil {
 		return skyFail(err)
 	}
-	if *core == "" || *endpoint == "" {
-		return skyFail(errors.New("需要 -core 与 -endpoint（请先选择 WARP 入口端点）"))
+	if *core == "" || (*endpoint == "" && *nodeFile == "") {
+		return skyFail(errors.New("请先选择 WARP 入口端点或订阅节点"))
 	}
 	o, err := skyOptions(*proto)
 	if err != nil {
 		return skyFail(err)
 	}
-	if err := ensureAccount(ctx, o); err != nil {
-		return skyFail(err)
-	}
+	var subNode *ProxySpec
 	ce := cachedEndpoint{Endpoint: *endpoint}
-	if cs, ok := cachedScanFor(scanKeyFor(o), scanFamilyV6()); ok {
-		if f, ok := pickForced(cs.Results, *endpoint); ok {
-			ce = f
+	if *nodeFile != "" {
+		data, err := os.ReadFile(*nodeFile)
+		if err != nil {
+			return skyFail(err)
+		}
+		var n ProxySpec
+		if err := json.Unmarshal(data, &n); err != nil || n.Name == "" {
+			return skyFail(errors.New("订阅节点无效"))
+		}
+		subNode = &n
+		o.customProxies = []ProxySpec{n}
+		o.activeProxy = n.Name
+	} else {
+		if err := ensureAccount(ctx, o); err != nil {
+			return skyFail(err)
+		}
+		if cs, ok := cachedScanFor(scanKeyFor(o), scanFamilyV6()); ok {
+			if f, ok := pickForced(cs.Results, *endpoint); ok {
+				ce = f
+			}
 		}
 	}
 	nodes, _ := loadVPNGateCache()
@@ -1046,6 +1072,9 @@ func skyVPNGateTest(ctx context.Context, args []string) int {
 		prof, err := parseOVPNProfile(n.Profile)
 		if err != nil {
 			return nil, err
+		}
+		if subNode != nil {
+			return probeSubscriptionExitConfig(o, prof, cfg.MixedPort, cfg.APIPort)
 		}
 		return probeCarrierExitConfig(o, ce, run, prof, cfg.MixedPort, cfg.APIPort)
 	}
