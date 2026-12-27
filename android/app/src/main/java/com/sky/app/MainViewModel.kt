@@ -64,8 +64,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val node = sub.nodes.firstOrNull { it.name == s.nodeName } ?: return null to "所选节点已不存在"
             spec.put("node", node.raw)
             label = node.name
-            if (s.subVia.isNotBlank() && s.subVia != node.name) {
-                val via = sub.nodes.firstOrNull { it.name == s.subVia } ?: return null to "前置节点已不存在"
+            // A front node only applies to nodes the subscription itself chains
+            // (dialer-proxy); every other node connects directly.
+            if (node.front.isNotEmpty()) {
+                if (s.subVia.isBlank()) return null to "该节点需要前置节点，请先在首页选择"
+                val viaSub = subs.value.firstOrNull { it.id == s.subViaSub } ?: sub
+                val via = viaSub.nodes.firstOrNull { it.name == s.subVia } ?: return null to "前置节点已不存在"
                 spec.put("via", via.raw)
                 label = "${via.name} → ${node.name}"
             }

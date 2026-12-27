@@ -698,11 +698,10 @@ func skyRun(ctx context.Context, args []string) int {
 		}
 	}
 	if sp.VPNGate == nil && sp.Mode == "sub" && sp.Node.Type == "openvpn" {
-		skyEmit("log", map[string]any{"msg": "等待 OpenVPN 节点握手（最长 35 秒）…"})
-		if err := skyWaitOpenVPN(ctx, o.apiPort, sp.Node.Name, 35*time.Second, authFailed, coreDone); err != nil {
+		skyEmit("log", map[string]any{"msg": "等待 OpenVPN 节点握手（最长 60 秒，被拒会自动重试同一节点）…"})
+		if err := skyWaitOpenVPN(ctx, o.apiPort, sp.Node.Name, 60*time.Second, authFailed, coreDone); err != nil {
 			stopCore()
-			msg := strings.ReplaceAll(err.Error(), "该 VPN Gate 中继拒绝认证（AUTH_FAILED），请手动换一个中继", "节点拒绝认证（AUTH_FAILED）：账号被服务器拒绝或已在别处登录")
-			skyEmit("unavailable", map[string]any{"reason": msg, "first": true})
+			skyEmit("unavailable", map[string]any{"reason": err.Error(), "first": true})
 			skyEmit("disconnected", map[string]any{"reason": "首次验证失败，未连接"})
 			return 3
 		}
@@ -711,8 +710,8 @@ func skyRun(ctx context.Context, args []string) int {
 		// An OpenVPN relay through WARP needs 5-30s to link. Wait for the real
 		// handshake before the first data-plane check, and stop at once on a
 		// definitive AUTH_FAILED. The relay is never swapped for another one.
-		skyEmit("log", map[string]any{"msg": "等待 VPN Gate 中继握手（最长 35 秒）…"})
-		if err := skyWaitOpenVPN(ctx, o.apiPort, mihomoOpenVPNName, 35*time.Second, authFailed, coreDone); err != nil {
+		skyEmit("log", map[string]any{"msg": "等待 VPN Gate 中继握手（最长 60 秒，被拒会自动重试同一中继）…"})
+		if err := skyWaitOpenVPN(ctx, o.apiPort, mihomoOpenVPNName, 60*time.Second, authFailed, coreDone); err != nil {
 			stopCore()
 			skyEmit("unavailable", map[string]any{"reason": err.Error(), "first": true})
 			skyEmit("disconnected", map[string]any{"reason": "首次验证失败，未连接"})
@@ -1008,11 +1007,27 @@ func skyVPNGate(ctx context.Context, args []string) int {
 }
 
 func skyWaitOpenVPN(ctx context.Context, apiPort int, proxyName string, window time.Duration, auth <-chan string, coreDone <-chan error) error {
+	// Volunteer OpenVPN servers often refuse the first handshake (AUTH_FAILED
+	// or a reset) and accept the next one; measured on the user's subscription,
+	// most residential relays failed round 1 and passed round 2 or 3. So a
+	// refusal is not final: keep re-dialing the SAME server until the window
+	// closes. Nothing here ever tries another server.
 	deadline := time.Now().Add(window)
 	start := time.Now()
+	authSeen := 0
 	type res struct {
 		ms  int
 		err error
+	}
+	drain := func() {
+		for {
+			select {
+			case <-auth:
+				authSeen++
+			default:
+				return
+			}
+		}
 	}
 	for time.Now().Before(deadline) {
 		remain := time.Until(deadline)
@@ -1027,23 +1042,22 @@ func skyWaitOpenVPN(ctx context.Context, apiPort int, proxyName string, window t
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-auth:
-			return errors.New("该 VPN Gate 中继拒绝认证（AUTH_FAILED），请手动换一个中继")
 		case err := <-coreDone:
 			return fmt.Errorf("核心意外退出: %v", err)
 		case r := <-ch:
+			drain()
 			if r.err == nil && r.ms > 0 {
-				skyEmit("log", map[string]any{"msg": fmt.Sprintf("中继握手完成（%ds，延迟 %dms）", int(time.Since(start).Seconds()), r.ms)})
+				skyEmit("log", map[string]any{"msg": fmt.Sprintf("握手完成（%ds，延迟 %dms）", int(time.Since(start).Seconds()), r.ms)})
 				return nil
 			}
 		}
-		select {
-		case <-auth:
-			return errors.New("该 VPN Gate 中继拒绝认证（AUTH_FAILED），请手动换一个中继")
-		case <-time.After(700 * time.Millisecond):
-		}
+		time.Sleep(1500 * time.Millisecond)
+		drain()
 	}
-	return fmt.Errorf("VPN Gate 中继 %s 内未完成握手（中继可能已下线或被干扰）", window)
+	if authSeen > 0 {
+		return fmt.Errorf("服务器 %s 内一直拒绝认证（AUTH_FAILED），请手动换一个节点", window)
+	}
+	return fmt.Errorf("%s 内未完成握手（节点可能已下线或被干扰）", window)
 }
 
 // skyVPNGateTest measures relays with a real OpenVPN handshake + download

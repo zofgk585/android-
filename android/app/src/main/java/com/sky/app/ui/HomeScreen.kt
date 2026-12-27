@@ -155,38 +155,41 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
                     listOf("direct" to "节点直出", "vg" to "接 VPN Gate"), if (settings.subExit) "vg" else "direct",
                 ) { k -> if (!active) vm.update { it.copy(subExit = k == "vg") } }
             }
-            if (settings.mode == "sub") {
+            val curNode = subs.firstOrNull { it.id == settings.subId }?.nodes?.firstOrNull { it.name == settings.nodeName }
+            if (settings.mode == "sub" && curNode?.front?.isNotEmpty() == true) {
                 Spacer(Modifier.height(10.dp))
                 var pick by remember { mutableStateOf(false) }
-                val nodes = subs.firstOrNull { it.id == settings.subId }?.nodes.orEmpty()
                 GlassCard(onClick = if (!active) ({ pick = true }) else null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        val needFront = nodes.firstOrNull { it.name == settings.nodeName }?.front?.isNotEmpty() == true
                         Text("前置节点", color = cs.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.weight(1f))
                         Text(
-                            settings.subVia.ifEmpty { if (needFront) "需要选择" else "无（直连）" },
-                            color = if (settings.subVia.isEmpty() && needFront) cs.error else cs.onSurface,
+                            settings.subVia.ifEmpty { "需要选择" },
+                            color = if (settings.subVia.isEmpty()) cs.error else cs.onSurface,
                             fontSize = 14.sp, fontWeight = FontWeight.Medium,
                         )
                         if (!active) Icon(Icons.Rounded.ChevronRight, null, tint = cs.onSurfaceVariant)
                     }
                 }
                 if (pick) {
+                    val choices = subs.flatMap { sub -> sub.nodes.filter { it.front.isEmpty() }.map { sub to it } }
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = { pick = false },
                         confirmButton = {},
                         dismissButton = { androidx.compose.material3.TextButton({ pick = false }) { Text("取消") } },
                         title = { Text("前置节点") },
                         text = {
-                            androidx.compose.foundation.lazy.LazyColumn(Modifier.height(420.dp)) {
-                                item {
-                                    Text("无（直连）", Modifier.fillMaxWidth().clickable { vm.update { it.copy(subVia = "") }; pick = false }.padding(vertical = 12.dp),
-                                        color = if (settings.subVia.isEmpty()) cs.primary else cs.onSurface)
-                                }
-                                items(nodes.filter { it.name != settings.nodeName && it.front.isEmpty() }.size) { i ->
-                                    val n = nodes.filter { it.name != settings.nodeName && it.front.isEmpty() }[i]
-                                    Text("${flagOf(n.cc)} ${n.name}", Modifier.fillMaxWidth().clickable { vm.update { it.copy(subVia = n.name) }; pick = false }.padding(vertical = 12.dp),
-                                        color = if (settings.subVia == n.name) cs.primary else cs.onSurface)
+                            androidx.compose.foundation.lazy.LazyColumn(Modifier.height(440.dp)) {
+                                items(choices.size) { i ->
+                                    val (sub, n) = choices[i]
+                                    val sel = settings.subVia == n.name && (settings.subViaSub == sub.id || settings.subViaSub.isEmpty())
+                                    Column(
+                                        Modifier.fillMaxWidth().clickable {
+                                            vm.update { it.copy(subVia = n.name, subViaSub = sub.id) }; pick = false
+                                        }.padding(vertical = 10.dp),
+                                    ) {
+                                        Text("${flagOf(n.cc)} ${n.name}", color = if (sel) cs.primary else cs.onSurface)
+                                        if (subs.size > 1) Text(sub.name, color = cs.onSurfaceVariant, fontSize = 11.sp)
+                                    }
                                 }
                             }
                         },
