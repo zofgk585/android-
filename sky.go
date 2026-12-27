@@ -569,6 +569,11 @@ func skyRun(ctx context.Context, args []string) int {
 	// (FlClash etc.) can never be mapped back to a name here; refuse them at once
 	// so the app re-resolves instead of hanging on a dead dial.
 	cfg = []byte(strings.Replace(string(cfg), "\nrules:\n", "\nrules:\n  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve\n", 1))
+	// A core from the previous session can still hold the resolver port for a
+	// moment after it was told to quit; take a free one instead of colliding.
+	if port := skyFreeLocalPort(); port > 0 {
+		cfg = []byte(strings.ReplaceAll(string(cfg), "127.0.0.1:1053", "127.0.0.1:"+strconv.Itoa(port)))
+	}
 	home, err := appDir()
 	if err != nil {
 		return skyFail(err)
@@ -1103,5 +1108,23 @@ func skyVPNGateTest(ctx context.Context, args []string) int {
 		rows = append(rows, m)
 	}
 	skyEmit("vpngate_test", map[string]any{"results": rows, "ok": ok, "total": len(rows)})
+	return 0
+}
+
+// skyFreeLocalPort returns a loopback port free for both TCP and UDP, or 0.
+func skyFreeLocalPort() int {
+	for i := 0; i < 20; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		u, err := net.ListenPacket("udp", "127.0.0.1:"+strconv.Itoa(port))
+		l.Close()
+		if err == nil {
+			u.Close()
+			return port
+		}
+	}
 	return 0
 }

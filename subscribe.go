@@ -154,6 +154,12 @@ var allowedFields = map[string]bool{
 	"username": true, "tfo": true, "tcp-fast-open": true, "udp-over-tcp": true,
 	"udp-over-tcp-version": true, "uot": true, "mptcp": true, "ip-version": true,
 	"ecc": true, "allow-insecure": true,
+	// openvpn
+	"proto": true, "dev": true, "data-ciphers": true, "data-ciphers-fallback": true,
+	"cert": true, "key": true, "tls-auth": true, "key-direction": true,
+	"tls-crypt": true, "tls-crypt-v2": true, "comp-lzo": true, "peer-info": true,
+	"ping": true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
+	"ip-stack": true,
 }
 
 // deniedFields 是「明确丢弃」的键。
@@ -185,6 +191,7 @@ var intFields = map[string]bool{
 	"cwnd": true, "heartbeat-interval": true, "hop-interval": true,
 	"request-timeout": true, "max-udp-relay-packet-size": true,
 	"persistent-keepalive": true,
+	"ping": true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
 }
 
 // 需要布尔化的字段。
@@ -1382,6 +1389,20 @@ func specFromMap(m map[string]any) ProxySpec {
 		}
 		if nk == "type" {
 			sp.Type = strings.ToLower(toStr(v))
+			continue
+		}
+		if nk == "auth-user-pass" {
+			// Some exporters nest OpenVPN credentials; mihomo wants them flat.
+			if am, ok := toMap(v); ok {
+				for ak, av := range am {
+					switch normKey(ak) {
+					case "username", "user":
+						putFieldN(sp.Fields, "username", av, false)
+					case "password", "pass":
+						putFieldN(sp.Fields, "password", av, false)
+					}
+				}
+			}
 			continue
 		}
 		putField(sp.Fields, k, v, false)
