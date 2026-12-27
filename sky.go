@@ -565,6 +565,10 @@ func skyRun(ctx context.Context, args []string) int {
 		// tunnel); refuse it immediately so apps fall back to IPv4.
 		cfg = []byte(strings.Replace(string(cfg), "\nrules:\n", "\nrules:\n  - IP-CIDR6,::/0,REJECT,no-resolve\n", 1))
 	}
+	// Fake-IP addresses (198.18.0.0/15) cached by apps from another proxy app
+	// (FlClash etc.) can never be mapped back to a name here; refuse them at once
+	// so the app re-resolves instead of hanging on a dead dial.
+	cfg = []byte(strings.Replace(string(cfg), "\nrules:\n", "\nrules:\n  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve\n", 1))
 	home, err := appDir()
 	if err != nil {
 		return skyFail(err)

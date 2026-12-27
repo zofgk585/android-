@@ -69,7 +69,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             spec.put("proto", s.proto).put("endpoint", s.endpoint)
             label = "${protoLabel(s.proto)} · ${s.endpoint}"
         }
-        val pin = vpngatePin.value
+        val pin = vpngatePin.value?.takeIf { s.mode != "sub" || s.subExit }
         if (pin != null) {
             spec.put("vpngate", pin)
             spec.put("label", "$label → ${pin.optString("country_short")} ${pin.optString("ip")}")

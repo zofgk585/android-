@@ -85,6 +85,7 @@ data class Settings(
     val autoMode: String = "interval",     // interval | usage | open
     val autoHours: Int = 4,
     val hideDead: Boolean = false,         // hide nodes whose last test failed
+    val subExit: Boolean = false,          // sub mode: chain the pinned VPN Gate relay (off = node exits directly)
     val appMode: String = "off",           // off | exclude | include
     val apps: Set<String> = emptySet(),    // package names for the per-app mode
 )
@@ -114,6 +115,7 @@ class Prefs(context: Context) {
         autoMode = sp.getString("autoMode", "interval")!!,
         autoHours = sp.getInt("autoHours", 4),
         hideDead = sp.getBoolean("hideDead", false),
+        subExit = sp.getBoolean("subExit", false),
         appMode = sp.getString("appMode", "off")!!,
         apps = sp.getStringSet("apps", emptySet())!!.toSet(),
     )
@@ -131,7 +133,7 @@ class Prefs(context: Context) {
             .putBoolean("warpV6", s.warpV6)
             .putBoolean("autoUpdate", s.autoUpdate).putString("autoMode", s.autoMode)
             .putInt("autoHours", s.autoHours).putBoolean("hideDead", s.hideDead)
-            .putString("appMode", s.appMode).putStringSet("apps", s.apps)
+            .putBoolean("subExit", s.subExit).putString("appMode", s.appMode).putStringSet("apps", s.apps)
             .apply()
     }
 

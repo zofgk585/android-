@@ -148,6 +148,12 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
             Segmented(
                 listOf("warp" to "WARP", "sub" to "订阅节点"), settings.mode,
             ) { m -> if (!active) vm.update { it.copy(mode = m) } }
+            if (settings.mode == "sub") {
+                Spacer(Modifier.height(10.dp))
+                Segmented(
+                    listOf("direct" to "节点直出", "vg" to "接 VPN Gate"), if (settings.subExit) "vg" else "direct",
+                ) { k -> if (!active) vm.update { it.copy(subExit = k == "vg") } }
+            }
         }
 
         // Current node — tap to choose (only when disconnected; Sky never switches by itself).
@@ -165,7 +171,7 @@ fun HomeScreen(vm: MainViewModel, pad: PaddingValues, onConnect: () -> Unit, ope
             GlassCard(onClick = if (!active) openNodes else null) {
                 Text(
                     (if (settings.mode == "sub") "订阅节点" else "WARP · ${protoLabel(settings.proto)}") +
-                        (pin?.let { "  →  ${flagOf(it.optString("country_short"))} ${it.optString("ip")}" } ?: ""),
+                        (pin?.takeIf { settings.mode != "sub" || settings.subExit }?.let { "  →  ${flagOf(it.optString("country_short"))} ${it.optString("ip")}" } ?: ""),
                     color = cs.onSurfaceVariant, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(6.dp))

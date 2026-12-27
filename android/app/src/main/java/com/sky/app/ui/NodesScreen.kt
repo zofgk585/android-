@@ -159,10 +159,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: Ma
         val settings by vm.settings.collectAsStateWithLifecycle()
         val cs = MaterialTheme.colorScheme
         Spacer(Modifier.height(2.dp))
-        Segmented(
-            listOf("none" to if (settings.mode == "sub") "节点直出" else "Cloudflare 直出", "vg" to "VPN Gate 中继"),
-            if (pin != null) "vg" else "none",
-        ) { k -> if (!locked && k == "none") vm.pinVPNGate(null) }
+        if (settings.mode == "sub") {
+            Segmented(
+                listOf("none" to "节点直出", "vg" to "接 VPN Gate"), if (settings.subExit) "vg" else "none",
+            ) { k -> if (!locked) vm.update { it.copy(subExit = k == "vg") } }
+        } else {
+            Segmented(
+                listOf("none" to "Cloudflare 直出", "vg" to "VPN Gate 中继"),
+                if (pin != null) "vg" else "none",
+            ) { k -> if (!locked && k == "none") vm.pinVPNGate(null) }
+        }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ActionButton("刷新", Icons.Rounded.Refresh, Modifier.weight(1f), enabled = !locked) { vm.fetchVPNGate(true) }
@@ -198,7 +204,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.vpngateSection(vm: Ma
                         else -> "—" to cs.onSurfaceVariant
                     }
                     NodeRow(flagOf(n.optString("country_short")), "${n.optString("ip")}:${n.optInt("port")}", sub, right, color, sel) {
-                        if (!locked) vm.pinVPNGate(n)
+                        if (!locked) {
+                            vm.pinVPNGate(n)
+                            if (settings.mode == "sub") vm.update { it.copy(subExit = true) }
+                        }
                     }
                 }
             }
