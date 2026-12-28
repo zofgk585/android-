@@ -392,6 +392,10 @@ object Repo {
         newId: String? = null, ovpnUser: String? = null, ovpnPass: String? = null,
     ): Boolean {
         val old = id?.let { i -> _subs.value.firstOrNull { it.id == i } }
+        if (old?.manual == true || url.startsWith(Subscription.MANUAL_PREFIX)) {
+            _toast.value = "手动添加的节点无需更新"
+            return true
+        }
         val subId = id ?: newId ?: UUID.randomUUID().toString().take(8)
         val user = ovpnUser ?: old?.ovpnUser ?: ""
         val pass = ovpnPass ?: old?.ovpnPass ?: ""
@@ -431,9 +435,12 @@ object Repo {
         }
         val arr = r.optJSONArray("nodes") ?: JSONArray()
         val renames = old?.renames ?: emptyMap()
-        val nodes = applyRenames((0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }, renames)
+        val edits = old?.edits ?: emptyMap()
+        val hidden = old?.hidden ?: emptySet()
+        val fetched = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }.filter { it.name !in hidden }
+        val nodes = applyRenames(applyEdits(fetched, edits), renames)
         val displayName = name.ifBlank { defaultSubName(url) }
-        val sub = Subscription(subId, displayName, url.trim(), nodes, System.currentTimeMillis(), via, renames, user, pass)
+        val sub = Subscription(subId, displayName, url.trim(), nodes, System.currentTimeMillis(), via, renames, user, pass, edits, hidden)
         _subs.value = if (old == null) _subs.value + sub else _subs.value.map { if (it.id == subId) sub else it }
         prefs.saveSubs(_subs.value)
         val cur = _settings.value
@@ -444,6 +451,19 @@ object Repo {
             else -> "${nodes.size} 个节点"
         }
         return true
+    }
+
+    /** Re-applies the user's edits after an update; the fresh provider copy becomes the new base. */
+    private fun applyEdits(nodes: List<Node>, edits: Map<String, JSONObject>): List<Node> {
+        if (edits.isEmpty()) return nodes
+        return nodes.map { n ->
+            val e = edits[n.name] ?: return@map n
+            val o = JSONObject(e.toString())
+            o.put("orig", n.name)
+            o.put("base", JSONObject(n.raw.toString()).apply { remove("base") })
+            if (n.front.isNotEmpty()) o.put("front", n.front) else o.remove("front")
+            Node.from(o)
+        }
     }
 
     /** Re-applies the user's renames after an update; a rename that would collide is skipped. */
@@ -473,7 +493,8 @@ object Repo {
         if (name == current) return null
         val nodes = s.nodes.map { if (it.name == current) it.renamed(name) else it }
         val renames = s.renames.toMutableMap().apply { put(node.orig, name) }
-        _subs.value = _subs.value.map { if (it.id == subId) it.copy(nodes = nodes, renames = renames) else it }
+        val edits = s.edits.toMutableMap().apply { get(node.orig)?.let { e -> put(node.orig, JSONObject(e.toString()).put("Name", name)) } }
+        _subs.value = _subs.value.map { if (it.id == subId) it.copy(nodes = nodes, renames = renames, edits = edits) else it }
         prefs.saveSubs(_subs.value)
         val m = _pings.value.toMutableMap()
         m.remove("$subId/$current")?.let { m["$subId/$name"] = it }
@@ -482,6 +503,165 @@ object Repo {
         if (cur.subId == subId && cur.nodeName == current) update { it.copy(nodeName = name) }
         if (cur.subViaSub == subId && cur.subVia == current) update { it.copy(subVia = name) }
         return null
+    }
+
+    // ---- Node editing / sharing ----
+
+    private fun nodeInUse(subId: String, name: String): Boolean {
+        val cur = _settings.value
+        return VpnState.session.value.phase != Phase.IDLE &&
+            ((cur.subId == subId && cur.nodeName == name) || (cur.subViaSub == subId && cur.subVia == name))
+    }
+
+    /** Validates an edited node with the engine (whitelist + core parse). cb(cleanNode, error) on the main thread. */
+    fun checkNode(node: JSONObject?, yaml: String?, cb: (JSONObject?, String?) -> Unit) {
+        scope.launch {
+            val args = mutableListOf("node-check", "-core", Engine.coreBin(app))
+            val f = File(app.cacheDir, if (yaml != null) "edit-node.yaml" else "edit-node.json")
+            withContext(Dispatchers.IO) { f.writeText(yaml ?: node.toString()) }
+            args += listOf(if (yaml != null) "-yaml" else "-node", f.absolutePath)
+            val r = Engine.call(app, *args.toTypedArray())
+            if (r.optString("event") == "node") cb(r.optJSONObject("node"), null) else cb(null, r.optString("msg").ifEmpty { "校验失败" })
+        }
+    }
+
+    fun exportNode(node: Node, format: String, cb: (String?, String, String?) -> Unit) {
+        scope.launch {
+            val f = File(app.cacheDir, "export-node.json")
+            withContext(Dispatchers.IO) { f.writeText(node.raw.toString()) }
+            val r = Engine.call(app, "node-export", "-node", f.absolutePath, "-format", format)
+            if (r.optString("event") == "export") cb(r.optString("text"), r.optString("format"), null)
+            else cb(null, format, r.optString("msg"))
+        }
+    }
+
+    /** WireGuard keys: generate a pair (private = null) or derive the public key. cb(private, public, error). */
+    fun wgKey(private: String?, cb: (String?, String?, String?) -> Unit) {
+        scope.launch {
+            val args = mutableListOf("wg-key")
+            if (!private.isNullOrBlank()) args += listOf("-private", private.trim())
+            val r = Engine.call(app, *args.toTypedArray())
+            if (r.optString("event") == "wg_key") cb(r.optString("private"), r.optString("public"), null)
+            else cb(null, null, r.optString("msg"))
+        }
+    }
+
+    /** Saves an engine-checked node over [current] in [subId]. Returns an error or null. */
+    fun saveNodeEdit(subId: String, current: String, clean: JSONObject): String? {
+        val s = _subs.value.firstOrNull { it.id == subId } ?: return "订阅不存在"
+        val old = s.nodes.firstOrNull { it.name == current } ?: return "节点不存在"
+        if (nodeInUse(subId, current)) return "节点正在使用，断开后再修改"
+        val name = cleanNodeName(clean.optString("Name"))
+        if (name.isEmpty()) return "名称不能为空"
+        if (name.lowercase() in RESERVED_NAMES) return "「$name」是保留名，换一个"
+        if (name != current && s.nodes.any { it.name == name }) return "同一订阅里已有「$name」"
+        val o = JSONObject(clean.toString()).put("Name", name)
+        old.raw.optString("cc").takeIf { it.isNotEmpty() }?.let { o.put("cc", it) }
+        if (old.front.isNotEmpty()) o.put("front", old.front)
+        val edits = s.edits.toMutableMap()
+        val renames = s.renames.toMutableMap()
+        if (!s.manual) {
+            o.put("orig", old.orig)
+            o.put("base", if (old.edited) old.raw.getJSONObject("base") else JSONObject(old.raw.toString()))
+            edits[old.orig] = JSONObject(o.toString()).apply { remove("base"); remove("orig") }
+            renames.remove(old.orig)
+        }
+        val node = Node.from(o)
+        val nodes = s.nodes.map { if (it.name == current) node else it }
+        _subs.value = _subs.value.map { if (it.id == subId) it.copy(nodes = nodes, edits = edits, renames = renames) else it }
+        prefs.saveSubs(_subs.value)
+        movePing(subId, current, name, clear = true)
+        followRename(subId, current, name)
+        return null
+    }
+
+    /** Drops the user's edit and rename of one node. */
+    fun resetNode(subId: String, current: String): String? {
+        val s = _subs.value.firstOrNull { it.id == subId } ?: return "订阅不存在"
+        val n = s.nodes.firstOrNull { it.name == current } ?: return "节点不存在"
+        if (!n.edited && n.orig == n.name) return null
+        if (nodeInUse(subId, current)) return "节点正在使用，断开后再恢复"
+        val base = if (n.edited) Node.from(n.raw.getJSONObject("base")) else n.renamed(n.orig)
+        val restored = if (base.name != n.orig) base.renamed(n.orig) else base
+        if (s.nodes.any { it.name == restored.name && it.name != current }) return "订阅里已有同名节点「${restored.name}」"
+        val nodes = s.nodes.map { if (it.name == current) restored else it }
+        _subs.value = _subs.value.map {
+            if (it.id == subId) it.copy(nodes = nodes, edits = it.edits - n.orig, renames = it.renames - n.orig) else it
+        }
+        prefs.saveSubs(_subs.value)
+        movePing(subId, current, restored.name, clear = true)
+        followRename(subId, current, restored.name)
+        return null
+    }
+
+    fun deleteNode(subId: String, current: String): String? {
+        val s = _subs.value.firstOrNull { it.id == subId } ?: return "订阅不存在"
+        val n = s.nodes.firstOrNull { it.name == current } ?: return "节点不存在"
+        if (nodeInUse(subId, current)) return "节点正在使用，断开后再删除"
+        _subs.value = _subs.value.map {
+            if (it.id != subId) it
+            else it.copy(
+                nodes = it.nodes.filterNot { x -> x.name == current },
+                hidden = if (it.manual) it.hidden else it.hidden + n.orig,
+                edits = it.edits - n.orig, renames = it.renames - n.orig,
+            )
+        }
+        prefs.saveSubs(_subs.value)
+        movePing(subId, current, null, clear = true)
+        val cur = _settings.value
+        if (cur.subId == subId && cur.nodeName == current) update { it.copy(nodeName = "") }
+        return null
+    }
+
+    /** Restores every node the user deleted from a subscription (takes effect on the next update). */
+    fun unhideAll(subId: String) {
+        _subs.value = _subs.value.map { if (it.id == subId) it.copy(hidden = emptySet()) else it }
+        prefs.saveSubs(_subs.value)
+        refreshSub(subId)
+    }
+
+    /** Adds an engine-checked node to the manual list ("我的节点"); returns an error or null. */
+    fun addManualNode(clean: JSONObject): String? {
+        var s = _subs.value.firstOrNull { it.manual }
+        if (s == null) {
+            s = Subscription(UUID.randomUUID().toString().take(8), "我的节点", Subscription.MANUAL_PREFIX, emptyList(), System.currentTimeMillis())
+            _subs.value = _subs.value + s
+        }
+        val used = s.nodes.map { it.name }.toSet()
+        var name = cleanNodeName(clean.optString("Name")).ifEmpty { clean.optJSONObject("Fields")?.optString("server").orEmpty().ifEmpty { "节点" } }
+        if (name.lowercase() in RESERVED_NAMES) name += "-1"
+        var i = 2
+        val base = name
+        while (name in used) name = "$base-${i++}"
+        val o = JSONObject(clean.toString()).put("Name", name)
+        listOf("orig", "base", "front").forEach { o.remove(it) }
+        val sub = s
+        _subs.value = _subs.value.map { if (it.id == sub.id) it.copy(nodes = it.nodes + Node.from(o), updatedAt = System.currentTimeMillis()) else it }
+        prefs.saveSubs(_subs.value)
+        _toast.value = "已添加到「${sub.name}」：$name"
+        return null
+    }
+
+    fun copyToManual(node: Node): String? {
+        if (node.front.isNotEmpty()) return "这个节点依赖订阅里的前置，不能单独复制"
+        return addManualNode(JSONObject(node.raw.toString()))
+    }
+
+    fun testNode(subId: String, name: String) = launchOp { doPing(subId, onlyOk = false, only = name) }
+
+    private fun movePing(subId: String, from: String, to: String?, clear: Boolean) {
+        val m = _pings.value.toMutableMap()
+        val v = m.remove("$subId/$from")
+        if (to != null && v != null && !clear) m["$subId/$to"] = v
+        _pings.value = m
+        prefs.savePings(m)
+    }
+
+    private fun followRename(subId: String, from: String, to: String) {
+        if (from == to) return
+        val cur = _settings.value
+        if (cur.subId == subId && cur.nodeName == from) update { it.copy(nodeName = to) }
+        if (cur.subViaSub == subId && cur.subVia == from) update { it.copy(subVia = to) }
     }
 
     fun renameSub(subId: String, wanted: String): String? {
@@ -495,10 +675,15 @@ object Repo {
     fun pingSub(id: String, onlyOk: Boolean) = launchOp { doPing(id, onlyOk) }
 
     /** Real handshake test through a throwaway core; falls back to a TCP connect test. */
-    private suspend fun doPing(id: String, onlyOk: Boolean) {
+    private suspend fun doPing(id: String, onlyOk: Boolean, only: String? = null) {
         val s = _subs.value.firstOrNull { it.id == id } ?: return
         val okNodes = s.nodes.filter { (_pings.value["$id/${it.name}"] ?: -1) >= 0 }
-        val nodes = if (onlyOk && okNodes.isNotEmpty()) okNodes else s.nodes
+        val nodes = when {
+            only != null -> s.nodes.filter { it.name == only }
+            onlyOk && okNodes.isNotEmpty() -> okNodes
+            else -> s.nodes
+        }
+        if (nodes.isEmpty()) return
         _busy.value = "测试 ${nodes.size} 个节点…"
         val f = File(app.cacheDir, "ping-nodes.json")
         withContext(Dispatchers.IO) { f.writeText(JSONArray().apply { nodes.forEach { put(it.raw) } }.toString()) }
@@ -526,7 +711,10 @@ object Repo {
         _pings.value = m
         prefs.savePings(m)
         val ok = res.keys().asSequence().count { res.optLong(it, -1) > 0 }
-        _toast.value = "$ok/${res.length()} 可用"
+        _toast.value = if (only != null) {
+            val v = res.optLong(only, -1)
+            if (v > 0) "$only：$v ms" else "$only：不通"
+        } else "$ok/${res.length()} 可用"
     }
 
     fun selectNode(subId: String, node: String) = update { it.copy(mode = "sub", subId = subId, nodeName = node) }
@@ -561,7 +749,7 @@ object Repo {
     fun runAuto() = launchOp {
         VpnState.log("自动更新开始")
         _subs.value.toList().forEach { sub ->
-            doFetchSub(sub.id, sub.name, sub.url, sub.via)
+            if (!sub.manual) doFetchSub(sub.id, sub.name, sub.url, sub.via)
             doPing(sub.id, onlyOk = false)
         }
         doScan()

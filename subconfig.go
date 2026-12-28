@@ -75,7 +75,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	writeLanBlock(&b, opts)
 	fmt.Fprintf(&b, "mode: %s\n", mihomoMode(opts))
 	b.WriteString("log-level: info\n")
-	fmt.Fprintf(&b, "ipv6: %t\n", opts.ipFamily() != famV4)
+	fmt.Fprintf(&b, "ipv6: %t\n", opts.ipFamily() != famV4 || opts.coreIPv6)
 	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", opts.apiPort)
 	// Two low-risk mihomo tunings: parallel TCP dials and a single shared
 	// health-check scheduler. Neither changes routing semantics.

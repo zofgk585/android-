@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Person
@@ -236,7 +237,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
         var show by remember { mutableStateOf(false) }
         Spacer(Modifier.height(2.dp))
         ActionButton("导入节点（链接 / 文件 / 扫码）", Icons.Rounded.Add, Modifier.fillMaxWidth()) { show = true }
-        if (show) ImportDialog(vm, onDismiss = { show = false })
+        var manual by remember { mutableStateOf(false) }
+        if (show) ImportDialog(vm, onDismiss = { show = false }, onManual = { show = false; manual = true })
+        if (manual) NodeEditorDialog(vm, null, null) { manual = false }
     }
     item {
         val subs by vm.subs.collectAsStateWithLifecycle()
@@ -285,23 +288,60 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
                                 }
                             }
                         }
-                        Text("长按节点可重命名", color = cs.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp, top = 2.dp))
+                        var query by rememberSaveable(sub.id + "/q") { mutableStateOf("") }
+                        var sortMs by rememberSaveable(sub.id + "/s") { mutableStateOf(false) }
+                        if (sub.nodes.size > 12) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    query, { query = it }, singleLine = true, placeholder = { Text("搜索节点", fontSize = 13.sp) },
+                                    leadingIcon = { Icon(Icons.Rounded.Search, null) }, modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+                                )
+                                Spacer(Modifier.size(6.dp))
+                                FilterChip(sortMs, { sortMs = !sortMs }, label = { Text("按延迟") })
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("长按节点：测试、编辑、改名、分享、删除", color = cs.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.weight(1f).padding(start = 6.dp, top = 2.dp))
+                            if (sub.hidden.isNotEmpty()) TextButton(onClick = { vm.unhideAll(sub.id) }) { Text("恢复已删除 ${sub.hidden.size}", fontSize = 12.sp) }
+                        }
+                        var menuFor by remember { mutableStateOf<String?>(null) }
                         var renaming by remember { mutableStateOf<String?>(null) }
+                        var editing by remember { mutableStateOf<String?>(null) }
+                        var sharing by remember { mutableStateOf<String?>(null) }
+                        menuFor?.let { cur ->
+                            sub.nodes.firstOrNull { it.name == cur }?.let { nd ->
+                                NodeMenuDialog(
+                                    vm, sub, nd, onDismiss = { menuFor = null },
+                                    onEdit = { menuFor = null; editing = cur },
+                                    onRename = { menuFor = null; renaming = cur },
+                                    onShare = { menuFor = null; sharing = cur },
+                                )
+                            }
+                        }
                         renaming?.let { cur ->
                             RenameDialog("重命名节点", cur, "更新订阅后仍保留新名字", { renaming = null }) { vm.renameNode(sub.id, cur, it) }
                         }
-                        sub.nodes.forEach { n ->
+                        editing?.let { cur ->
+                            sub.nodes.firstOrNull { it.name == cur }?.let { nd -> NodeEditorDialog(vm, sub.id, nd) { editing = null } }
+                        }
+                        sharing?.let { cur ->
+                            sub.nodes.firstOrNull { it.name == cur }?.let { nd -> ShareNodeDialog(vm, nd) { sharing = null } }
+                        }
+                        val shownNodes = sub.nodes
+                            .filter { query.isBlank() || it.name.contains(query.trim(), true) || it.server.contains(query.trim(), true) }
+                            .let { l -> if (sortMs) l.sortedBy { (pings["${sub.id}/${it.name}"] ?: -1L).let { ms -> if (ms <= 0) Long.MAX_VALUE else ms } } else l }
+                        shownNodes.forEach { n ->
                             if (filter.isNotEmpty() && n.type != filter) return@forEach
                             val sel = settings.subId == sub.id && settings.nodeName == n.name
                             val ms = pings["${sub.id}/${n.name}"]
                             if (settings.hideDead && ms != null && ms < 0 && !sel) return@forEach
-                            val subtitle = protoName(n.type) + (if (n.orig != n.name) " · 原名 ${n.orig}" else "")
+                            val subtitle = protoName(n.type) + (if (n.edited) " · 已修改" else "") + (if (n.orig != n.name) " · 原名 ${n.orig}" else "")
                             NodeRow(
                                 flagOf(n.cc), n.name, subtitle,
                                 when { ms == null -> ""; ms < 0 -> "超时"; else -> "$ms ms" },
                                 msColor(ms ?: 0L, 200, 500, cs.error, cs.onSurfaceVariant),
                                 sel && settings.mode == "sub",
-                                onLongClick = { renaming = n.name },
+                                onLongClick = { menuFor = n.name },
                             ) { if (!locked) vm.selectNode(sub.id, n.name) }
                         }
                     }

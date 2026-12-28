@@ -135,6 +135,12 @@ func runSky(args []string) int {
 		return skyClearCache(rest)
 	case "delay":
 		return skyDelay(ctx, rest)
+	case "node-check":
+		return skyNodeCheck(ctx, rest)
+	case "node-export":
+		return skyNodeExport(rest)
+	case "wg-key":
+		return skyWGKey(rest)
 	}
 	return skyFail(fmt.Errorf("sky: unknown subcommand %q", sub))
 }
@@ -514,6 +520,9 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 			return nil, o, errors.New("没有选择节点")
 		}
 		o.connMode = "subscription"
+		if isV6OnlyWG(sp.Node) || (sp.Via != nil && isV6OnlyWG(*sp.Via)) {
+			o.coreIPv6 = true
+		}
 		if sp.Node.Front != "" && (sp.Via == nil || sp.Via.Name == "") {
 			return nil, o, fmt.Errorf("该节点在订阅里需要经「%s」中转，请先在首页选择前置节点", sp.Node.Front)
 		}
@@ -1401,7 +1410,11 @@ func skyDelayCore(ctx context.Context, corePath string, list []ProxySpec) (int, 
 	var b strings.Builder
 	fmt.Fprintf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\n", mixed)
 	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", api)
-	b.WriteString("mode: rule\nlog-level: warning\nipv6: false\n")
+	v6 := false
+	for _, n := range list {
+		v6 = v6 || isV6OnlyWG(n)
+	}
+	fmt.Fprintf(&b, "mode: rule\nlog-level: warning\nipv6: %t\n", v6)
 	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n")
 	b.WriteString("  proxy-server-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n    - 8.8.8.8\n")
 	b.WriteString("proxies:\n")
@@ -1482,4 +1495,11 @@ func skyDelayAll(ctx context.Context, api int, list []ProxySpec, testURL string,
 	}
 	wg.Wait()
 	return out
+}
+
+// isV6OnlyWG reports a WireGuard node whose tunnel only has an IPv6 address
+// (IPv6 tunnel brokers, NAT64/DNS64 services). Its targets must resolve to
+// AAAA inside the tunnel, which the core refuses while its ipv6 switch is off.
+func isV6OnlyWG(n ProxySpec) bool {
+	return n.Type == "wireguard" && toStr(n.Fields["ip"]) == "" && toStr(n.Fields["ipv6"]) != ""
 }

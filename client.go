@@ -818,7 +818,7 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		// and loop straight back into the sidecar.
 		b.WriteString("find-process-mode: always\n")
 	}
-	fmt.Fprintf(&b, "ipv6: %t\n", opts.ipFamily() != famV4)
+	fmt.Fprintf(&b, "ipv6: %t\n", opts.ipFamily() != famV4 || opts.coreIPv6)
 	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", opts.apiPort)
 	// Additive core tunings (S1-4): parallel TCP dials and unified delay
 	// accounting. Rendered only when the connect's capability gate confirmed the

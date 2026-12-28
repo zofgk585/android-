@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -60,7 +61,7 @@ import kotlinx.coroutines.withContext
  * code), or a file (Clash YAML, base64, links, WireGuard .conf, OpenVPN .ovpn).
  */
 @Composable
-fun ImportDialog(vm: MainViewModel, onDismiss: () -> Unit) {
+fun ImportDialog(vm: MainViewModel, onDismiss: () -> Unit, onManual: () -> Unit = {}) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf("text") }
@@ -108,8 +109,8 @@ fun ImportDialog(vm: MainViewModel, onDismiss: () -> Unit) {
         title = { Text("导入节点") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Segmented(listOf("text" to "链接", "file" to "文件", "scan" to "扫码"), tab) { tab = it; msg = "" }
-                OutlinedTextField(name, { name = it }, label = { Text("名称（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Segmented(listOf("text" to "链接", "file" to "文件", "scan" to "扫码", "manual" to "手动"), tab) { tab = it; msg = "" }
+                if (tab != "manual") OutlinedTextField(name, { name = it }, label = { Text("名称（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 when (tab) {
                     "text" -> {
                         OutlinedTextField(
@@ -148,6 +149,10 @@ fun ImportDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                                 visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                    }
+                    "manual" -> {
+                        Text("手动填写一个节点（像 WireGuard 客户端那样逐项填写，也可以直接粘贴 YAML），保存到「我的节点」。", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                        ActionButton("打开节点编辑器", Icons.Rounded.Edit, Modifier.fillMaxWidth()) { onManual() }
                     }
                     "scan" -> {
                         ActionButton("相机扫码", Icons.Rounded.QrCodeScanner, Modifier.fillMaxWidth()) {

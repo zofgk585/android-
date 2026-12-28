@@ -13,6 +13,9 @@ data class Node(val name: String, val type: String, val cc: String, val raw: JSO
     /** Name the provider shipped (renames are keyed by it so they survive updates). */
     val orig: String get() = raw.optString("orig").ifEmpty { name }
 
+    /** The user edited this node in Sky; [base] holds what the provider shipped. */
+    val edited: Boolean get() = raw.has("base")
+
     fun renamed(newName: String): Node {
         val o = JSONObject(raw.toString())
         if (!o.has("orig")) o.put("orig", name)
@@ -43,29 +46,42 @@ data class Subscription(
     /** Credentials for an imported .ovpn that asks for auth-user-pass. */
     val ovpnUser: String = "",
     val ovpnPass: String = "",
+    /** User edits: provider's node name -> the full edited node (raw JSON). */
+    val edits: Map<String, JSONObject> = emptyMap(),
+    /** Provider node names the user deleted (kept hidden across updates). */
+    val hidden: Set<String> = emptySet(),
 ) {
     /** Imported from a file / QR / pasted text kept on the device (no remote URL). */
     val local: Boolean get() = url.startsWith(LOCAL_PREFIX)
+    /** Nodes the user created or copied in Sky; nothing to fetch. */
+    val manual: Boolean get() = url.startsWith(MANUAL_PREFIX)
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("name", name); put("url", url); put("updatedAt", updatedAt)
         if (via != null) put("via", via)
         if (renames.isNotEmpty()) put("renames", JSONObject().apply { renames.forEach { (k, v) -> put(k, v) } })
         if (ovpnUser.isNotEmpty()) { put("ovpnUser", ovpnUser); put("ovpnPass", ovpnPass) }
+        if (edits.isNotEmpty()) put("edits", JSONObject().apply { edits.forEach { (k, v) -> put(k, v) } })
+        if (hidden.isNotEmpty()) put("hidden", JSONArray().apply { hidden.forEach { put(it) } })
         put("nodes", JSONArray().apply { nodes.forEach { put(it.raw) } })
     }
 
     companion object {
         const val LOCAL_PREFIX = "local:"
+        const val MANUAL_PREFIX = "manual:"
 
         fun from(o: JSONObject): Subscription {
             val arr = o.optJSONArray("nodes") ?: JSONArray()
             val nodes = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }
             val rn = o.optJSONObject("renames")
             val renames = rn?.keys()?.asSequence()?.associateWith { rn.optString(it) } ?: emptyMap()
+            val ed = o.optJSONObject("edits")
+            val edits = ed?.keys()?.asSequence()?.mapNotNull { k -> ed.optJSONObject(k)?.let { k to it } }?.toMap() ?: emptyMap()
+            val hid = o.optJSONArray("hidden")
+            val hidden = (0 until (hid?.length() ?: 0)).map { hid!!.optString(it) }.toSet()
             return Subscription(
                 o.optString("id"), o.optString("name"), o.optString("url"), nodes, o.optLong("updatedAt"),
-                o.optJSONObject("via"), renames, o.optString("ovpnUser"), o.optString("ovpnPass"),
+                o.optJSONObject("via"), renames, o.optString("ovpnUser"), o.optString("ovpnPass"), edits, hidden,
             )
         }
     }

@@ -83,6 +83,10 @@ type options struct {
 	// handed to the core process. mihomo then uses that fd instead of creating
 	// an interface, and leaves routing to the VpnService.
 	androidTunFD int
+	// coreIPv6 turns on the core's global ipv6 switch without changing the
+	// family the TUN/DNS hand out: an IPv6-only WireGuard node must be allowed
+	// to resolve AAAA (DNS64) inside its tunnel.
+	coreIPv6 bool
 	// tunDevice is the Windows adapter name for this session. sing-tun derives
 	// the wintun GUID from it, so it must not repeat after a crashed session.
 	tunDevice string
