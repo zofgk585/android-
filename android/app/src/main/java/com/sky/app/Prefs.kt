@@ -10,6 +10,15 @@ data class Node(val name: String, val type: String, val cc: String, val raw: JSO
     val port: String get() = raw.optJSONObject("Fields")?.opt("port")?.toString() ?: ""
     /** The subscription wants this node dialed through another one (its dialer-proxy). */
     val front: String get() = raw.optString("front")
+    /** Name the provider shipped (renames are keyed by it so they survive updates). */
+    val orig: String get() = raw.optString("orig").ifEmpty { name }
+
+    fun renamed(newName: String): Node {
+        val o = JSONObject(raw.toString())
+        if (!o.has("orig")) o.put("orig", name)
+        o.put("Name", newName)
+        return from(o)
+    }
 
     companion object {
         fun from(o: JSONObject) = Node(
@@ -29,18 +38,35 @@ data class Subscription(
     val updatedAt: Long,
     /** Node this subscription is fetched through (raw node JSON), or null for auto. */
     val via: JSONObject? = null,
+    /** User renames: provider's node name -> the name the user chose. */
+    val renames: Map<String, String> = emptyMap(),
+    /** Credentials for an imported .ovpn that asks for auth-user-pass. */
+    val ovpnUser: String = "",
+    val ovpnPass: String = "",
 ) {
+    /** Imported from a file / QR / pasted text kept on the device (no remote URL). */
+    val local: Boolean get() = url.startsWith(LOCAL_PREFIX)
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("name", name); put("url", url); put("updatedAt", updatedAt)
         if (via != null) put("via", via)
+        if (renames.isNotEmpty()) put("renames", JSONObject().apply { renames.forEach { (k, v) -> put(k, v) } })
+        if (ovpnUser.isNotEmpty()) { put("ovpnUser", ovpnUser); put("ovpnPass", ovpnPass) }
         put("nodes", JSONArray().apply { nodes.forEach { put(it.raw) } })
     }
 
     companion object {
+        const val LOCAL_PREFIX = "local:"
+
         fun from(o: JSONObject): Subscription {
             val arr = o.optJSONArray("nodes") ?: JSONArray()
             val nodes = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }
-            return Subscription(o.optString("id"), o.optString("name"), o.optString("url"), nodes, o.optLong("updatedAt"), o.optJSONObject("via"))
+            val rn = o.optJSONObject("renames")
+            val renames = rn?.keys()?.asSequence()?.associateWith { rn.optString(it) } ?: emptyMap()
+            return Subscription(
+                o.optString("id"), o.optString("name"), o.optString("url"), nodes, o.optLong("updatedAt"),
+                o.optJSONObject("via"), renames, o.optString("ovpnUser"), o.optString("ovpnPass"),
+            )
         }
     }
 }

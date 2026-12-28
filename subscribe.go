@@ -91,6 +91,7 @@ type SubSource struct {
 type ParsedInput struct {
 	Proxies []ProxySpec
 	Source  string
+	Skipped int // 类型不受支持而被跳过的节点数
 }
 
 // newSubID returns a collision-resistant subscription identity. It is stable for
@@ -165,6 +166,53 @@ var allowedFields = map[string]bool{
 	"ip-stack": true,
 	// masque / amneziawg
 	"uri": true, "amnezia-wg-option": true,
+	// TLS / 传输层扩展（所有 TLS 类协议共用）
+	"certificate": true, "ech-opts": true, "name-cert-verify": true,
+	"shadow-tls-opts": true, "restls-opts": true, "jls-opts": true, "tlsmirror-opts": true,
+	"smux": true, "xhttp-opts": true, "mkcp-opts": true, "mekya-opts": true,
+	"encryption": true, "ss-opts": true, "packet-addr": true, "xudp": true,
+	// anytls
+	"client-metadata": true, "idle-session-check-interval": true,
+	"idle-session-timeout": true, "min-idle-session": true,
+	// hysteria / hysteria2 / tuic / shadowquic / trusttunnel / masque
+	"ports": true, "bbr-profile": true, "obfs-max-packet-size": true, "obfs-min-packet-size": true,
+	"realm-id": true, "realm-opts": true, "server-url": true, "stun-servers": true, "token": true,
+	"disable-sni": true, "keep-alive-interval": true, "max-datagram-frame-size": true,
+	"quic-versions": true, "udp-over-stream": true, "zero-rtt": true,
+	"health-check": true, "max-connections": true, "max-streams": true, "min-streams": true,
+	"quic": true, "quic-options": true, "reuse-options": true,
+	// snell
+	"psk": true, "version": true, "obfs-opts": true, "reuse": true, "userkey": true,
+	// ssh
+	"host-key": true, "host-key-algorithms": true, "private-key-passphrase": true,
+	// mieru
+	"port-range": true, "transport": true, "multiplexing": true,
+	"handshake-mode": true, "traffic-pattern": true,
+	// sudoku
+	"aead-method": true, "conns": true, "custom-table": true, "custom-tables": true,
+	"enable-pure-downlink": true, "httpmask": true, "multiplex": true,
+	"padding-max": true, "padding-min": true, "padding-rate": true,
+	"server-key": true, "table-type": true, "udp-mode": true,
+	// naive
+	"extra-headers": true, "idle-timeout": true, "insecure-concurrency": true, "tunnel-timeout": true,
+	// amneziawg 2.0 / wireguard 扩展
+	"jc": true, "jmin": true, "jmax": true, "s1": true, "s2": true, "s3": true, "s4": true,
+	"h1": true, "h2": true, "h3": true, "h4": true,
+	"i1": true, "i2": true, "i3": true, "i4": true, "i5": true, "itime": true,
+	"content-padding-addition": true, "disable-cookies": true, "header-protection-key": true,
+	"keepalive-timeout": true, "max-handshake-attempts": true, "random-trailers": true,
+	"reject-after-time": true, "rekey-after-time": true, "rekey-timeout": true,
+}
+
+// supportedTypes 是 Sky 接受的节点类型（mihomo v1.19.36 均已实测可识别）。
+// 组网类（tailscale/zerotier/easytier）需要账号与本地状态目录，不作为订阅节点导入；
+// direct/dns/rematch 等内置策略也不接受。
+var supportedTypes = map[string]bool{
+	"ss": true, "ssr": true, "snell": true, "vmess": true, "vless": true, "trojan": true,
+	"anytls": true, "naive": true, "mieru": true, "sudoku": true,
+	"hysteria": true, "hysteria2": true, "tuic": true, "shadowquic": true,
+	"wireguard": true, "ssh": true, "masque": true, "trusttunnel": true, "openvpn": true,
+	"http": true, "socks5": true,
 }
 
 // deniedFields 是「明确丢弃」的键。
@@ -182,6 +230,8 @@ var deniedFields = map[string]bool{
 	"name": true, "type": true,
 	"allow-lan": true, "bind-address": true, "external-ui": true,
 	"secret": true, "sniffer": true,
+	// 能让节点在本机写文件或连控制面的字段
+	"state-dir": true, "control-url": true,
 }
 
 // 少数 mihomo 字段是驼峰命名，规范化后需还原成规范键名。
@@ -195,8 +245,10 @@ var intFields = map[string]bool{
 	"recv-window-conn": true, "recv-window": true, "max-open-streams": true,
 	"cwnd": true, "heartbeat-interval": true, "hop-interval": true,
 	"request-timeout": true, "max-udp-relay-packet-size": true,
-	"persistent-keepalive": true,
-	"ping":                 true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
+	"persistent-keepalive": true, "version": true, "idle-session-check-interval": true,
+	"idle-session-timeout": true, "min-idle-session": true, "keep-alive-interval": true,
+	"jc": true, "jmin": true, "jmax": true, "s1": true, "s2": true, "s3": true, "s4": true,
+	"ping": true, "ping-restart": true, "tran-window": true, "handshake-timeout": true,
 }
 
 // 需要布尔化的字段。
@@ -206,7 +258,7 @@ var boolFields = map[string]bool{
 	"udp-over-tcp": true, "uot": true, "tfo": true, "fast-open": true,
 	"tcp-fast-open": true, "mptcp": true, "reduce-rtt": true,
 	"global-padding": true, "authenticated-length": true,
-	"allow-insecure": true,
+	"allow-insecure": true, "zero-rtt": true, "udp-over-stream": true, "disable-sni": true,
 }
 
 // 需要按逗号拆成 []any 的字段。
@@ -231,6 +283,9 @@ var queryKeyAliases = map[string]string{
 	"cca": "congestion-controller", "congestion": "congestion-controller",
 	"upmbps": "up", "downmbps": "down", "obfspassword": "obfs-password",
 	"authstr": "auth-str", "header": "headers",
+	"congestion-control": "congestion-controller",
+	"publickey": "public-key", "privatekey": "private-key", "presharedkey": "pre-shared-key",
+	"address": "ip", "obfsparam": "obfs",
 }
 
 // vmess base64 JSON 的键 → 目标字段（空串表示忽略）。
@@ -245,8 +300,10 @@ var vmessJSONAliases = map[string]string{
 // 支持的分享链接 scheme。
 var supportedSchemes = map[string]bool{
 	"ss": true, "ssr": true, "vmess": true, "vless": true, "trojan": true,
-	"hysteria2": true, "hy2": true, "tuic": true, "wireguard": true,
-	"socks5": true, "http": true, "https": true,
+	"hysteria2": true, "hy2": true, "tuic": true, "wireguard": true, "wg": true,
+	"socks5": true, "socks": true, "http": true, "https": true,
+	"anytls": true, "hysteria": true, "naive+https": true, "naive+quic": true, "naive+http": true,
+	"ssh": true, "mieru": true, "mierus": true,
 }
 
 var reservedNames = map[string]bool{
@@ -1021,6 +1078,9 @@ func parseUserinfo(sp *ProxySpec, u *url.URL) {
 	case "vless":
 		putField(sp.Fields, "uuid", user, false)
 	case "trojan", "hysteria2":
+		if pass != "" && sp.Type == "hysteria2" {
+			user = user + ":" + pass // hysteria2 userpass 认证
+		}
 		putField(sp.Fields, "password", user, false)
 	case "tuic":
 		putField(sp.Fields, "uuid", user, false)
@@ -1030,6 +1090,20 @@ func parseUserinfo(sp *ProxySpec, u *url.URL) {
 	case "wireguard":
 		putField(sp.Fields, "private-key", user, false)
 	case "socks5", "http":
+		if pass == "" {
+			if du, dp, ok := decodeUserinfoB64(user); ok {
+				user, pass = du, dp
+			}
+		}
+		putField(sp.Fields, "username", user, false)
+		if pass != "" {
+			putField(sp.Fields, "password", pass, false)
+		}
+	case "anytls":
+		putField(sp.Fields, "password", user, false)
+	case "hysteria":
+		putField(sp.Fields, "auth-str", user, false)
+	case "naive", "ssh":
 		putField(sp.Fields, "username", user, false)
 		if pass != "" {
 			putField(sp.Fields, "password", pass, false)
@@ -1375,6 +1449,14 @@ func ParseNodeURI(s string) (ProxySpec, error) {
 	case "https":
 		sp.Type = "http"
 		putFieldN(sp.Fields, "tls", true, false)
+	case "wg":
+		sp.Type = "wireguard"
+	case "socks":
+		sp.Type = "socks5"
+	case "naive+https", "naive+quic", "naive+http":
+		sp.Type = "naive"
+	case "mierus":
+		sp.Type = "mieru"
 	default:
 		sp.Type = scheme
 	}
@@ -1386,8 +1468,13 @@ func ParseNodeURI(s string) (ProxySpec, error) {
 		err = parseSSR(&sp, orig, u)
 	case "vmess":
 		err = parseVmess(&sp, orig, u)
+	case "mieru":
+		err = parseMieru(&sp, orig, u)
 	default:
 		err = parseHierarchical(&sp, u)
+		if err == nil {
+			postLink(&sp, u)
+		}
 	}
 	if err != nil {
 		return ProxySpec{}, nodeErr(orig, err)
@@ -1555,6 +1642,9 @@ func finalize(in *ParsedInput) *ParsedInput {
 	return in
 }
 
+// subNodeName 是单节点文件（.conf/.ovpn）没有名字时使用的名字，由 sky sub-fetch -name 设置。
+var subNodeName string
+
 // ParseSubscription 自动识别订阅形态并解析，输入上限 4MB。
 func ParseSubscription(raw []byte) (*ParsedInput, error) {
 	return parseSubscription(raw, 0)
@@ -1591,6 +1681,22 @@ func parseSubscription(raw []byte, depth int) (*ParsedInput, error) {
 		return in, nil
 	}
 
+	// ①′ WireGuard / AmneziaWG .conf、OpenVPN .ovpn
+	if looksLikeWGConf(text) {
+		sp, err := parseWGConf(text, subNodeName)
+		if err != nil {
+			return nil, err
+		}
+		return finalize(&ParsedInput{Proxies: []ProxySpec{sp}, Source: "wgconf"}), nil
+	}
+	if looksLikeOVPN(text) {
+		sp, err := parseOVPNNode(text, subNodeName)
+		if err != nil {
+			return nil, err
+		}
+		return finalize(&ParsedInput{Proxies: []ProxySpec{sp}, Source: "ovpn"}), nil
+	}
+
 	// ② 完整 Clash YAML（含 proxies:）→ 只取 proxies 列表，忽略所有其它顶层键
 	var top map[string]any
 	if err := yaml.Unmarshal(raw, &top); err == nil && top != nil {
@@ -1601,8 +1707,17 @@ func parseSubscription(raw []byte, depth int) (*ParsedInput, error) {
 					proxies = append(proxies, specFromMap(m))
 				}
 			}
-			return finalize(&ParsedInput{Proxies: proxies, Source: "yaml"}), nil
+			proxies, skipped := filterSupported(proxies)
+			return finalize(&ParsedInput{Proxies: proxies, Source: "yaml", Skipped: skipped}), nil
 		}
+	}
+	// ②′ 直接粘贴的节点列表 / 单个节点 YAML
+	if proxies, ok := parseLooseYAML(raw); ok {
+		proxies, skipped := filterSupported(proxies)
+		if len(proxies) == 0 {
+			return nil, fmt.Errorf("parse subscription: 节点类型不受支持")
+		}
+		return finalize(&ParsedInput{Proxies: proxies, Source: "yaml", Skipped: skipped}), nil
 	}
 
 	// ③ base64 解码后得到一行行 URI

@@ -1,7 +1,9 @@
 package com.sky.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +24,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Radar
@@ -35,6 +38,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -131,14 +135,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.warpSection(vm: MainV
 }
 
 @Composable
-private fun NodeRow(flag: String, title: String, sub: String, right: String, rightColor: Color, selected: Boolean, onClick: () -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+private fun NodeRow(
+    flag: String, title: String, sub: String, right: String, rightColor: Color, selected: Boolean,
+    onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(if (selected) cs.primary.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -227,8 +235,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
     item {
         var show by remember { mutableStateOf(false) }
         Spacer(Modifier.height(2.dp))
-        ActionButton("导入订阅 / 节点链接", Icons.Rounded.Add, Modifier.fillMaxWidth()) { show = true }
-        if (show) AddSubDialog(vm, onDismiss = { show = false }) { name, url, via -> show = false; vm.addSubscription(name, url, via) }
+        ActionButton("导入节点（链接 / 文件 / 扫码）", Icons.Rounded.Add, Modifier.fillMaxWidth()) { show = true }
+        if (show) ImportDialog(vm, onDismiss = { show = false })
     }
     item {
         val subs by vm.subs.collectAsStateWithLifecycle()
@@ -247,8 +255,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(sub.name, color = cs.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${sub.nodes.size} 个节点" + (if (okCount > 0) " · $okCount 可用" else "") + (sub.via?.let { " · 经 " + it.optString("Name") } ?: ""), maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant, fontSize = 12.sp)
+                            Text("${sub.nodes.size} 个节点" + (if (okCount > 0) " · $okCount 可用" else "") + (if (sub.local) " · 本地" else "") + (sub.via?.let { " · 经 " + it.optString("Name") } ?: ""), maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant, fontSize = 12.sp)
                         }
+                        var renameSub by remember { mutableStateOf(false) }
+                        IconButton(onClick = { renameSub = true }) { Icon(Icons.Rounded.Edit, "重命名", tint = cs.onSurfaceVariant) }
+                        if (renameSub) RenameDialog("重命名订阅", sub.name, "", { renameSub = false }) { vm.renameSub(sub.id, it) }
                         Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = cs.onSurfaceVariant)
                     }
                     Spacer(Modifier.height(8.dp))
@@ -264,15 +275,33 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
                     }
                     if (expanded) {
                         Spacer(Modifier.height(6.dp))
+                        val types = remember(sub.nodes) { sub.nodes.groupingBy { it.type }.eachCount().toList().sortedByDescending { it.second } }
+                        var filter by rememberSaveable(sub.id + "/f") { mutableStateOf("") }
+                        if (types.size > 1) {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(filter.isEmpty(), { filter = "" }, label = { Text("全部 ${sub.nodes.size}") })
+                                types.forEach { (t, c) ->
+                                    FilterChip(filter == t, { filter = if (filter == t) "" else t }, label = { Text("${protoName(t)} $c") })
+                                }
+                            }
+                        }
+                        Text("长按节点可重命名", color = cs.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp, top = 2.dp))
+                        var renaming by remember { mutableStateOf<String?>(null) }
+                        renaming?.let { cur ->
+                            RenameDialog("重命名节点", cur, "更新订阅后仍保留新名字", { renaming = null }) { vm.renameNode(sub.id, cur, it) }
+                        }
                         sub.nodes.forEach { n ->
+                            if (filter.isNotEmpty() && n.type != filter) return@forEach
                             val sel = settings.subId == sub.id && settings.nodeName == n.name
                             val ms = pings["${sub.id}/${n.name}"]
                             if (settings.hideDead && ms != null && ms < 0 && !sel) return@forEach
+                            val subtitle = protoName(n.type) + (if (n.orig != n.name) " · 原名 ${n.orig}" else "")
                             NodeRow(
-                                flagOf(n.cc), n.name, n.type,
+                                flagOf(n.cc), n.name, subtitle,
                                 when { ms == null -> ""; ms < 0 -> "超时"; else -> "$ms ms" },
                                 msColor(ms ?: 0L, 200, 500, cs.error, cs.onSurfaceVariant),
                                 sel && settings.mode == "sub",
+                                onLongClick = { renaming = n.name },
                             ) { if (!locked) vm.selectNode(sub.id, n.name) }
                         }
                     }
@@ -280,50 +309,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.subSection(vm: MainVi
             }
         }
     }
-}
-
-@Composable
-private fun AddSubDialog(vm: MainViewModel, onDismiss: () -> Unit, onAdd: (String, String, Node?) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-    var via by remember { mutableStateOf<Node?>(null) }
-    var pick by remember { mutableStateOf(false) }
-    val subs by vm.subs.collectAsStateWithLifecycle()
-    // Only nodes that dial out on their own can carry the fetch.
-    val carriers = remember(subs) { subs.flatMap { it.nodes }.filter { it.front.isEmpty() } }
-    val clip = LocalClipboardManager.current
-    val cs = MaterialTheme.colorScheme
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("导入订阅") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(name, { name = it }, label = { Text("名称（可选）") }, singleLine = true)
-                OutlinedTextField(
-                    url, { url = it }, label = { Text("订阅地址或节点链接") }, minLines = 2, maxLines = 5,
-                    trailingIcon = {
-                        IconButton(onClick = { clip.getText()?.text?.let { url = it } }) { Icon(Icons.Rounded.ContentPaste, "粘贴") }
-                    },
-                )
-                Column {
-                    Text("获取方式", color = cs.onSurfaceVariant, fontSize = 12.sp)
-                    Box {
-                        TextButton(onClick = { pick = true }, enabled = carriers.isNotEmpty()) {
-                            Text(via?.let { "经节点：${it.name}" } ?: "自动（已连接时经当前连接）", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        DropdownMenu(expanded = pick, onDismissRequest = { pick = false }, modifier = Modifier.heightIn(max = 360.dp)) {
-                            DropdownMenuItem(text = { Text("自动") }, onClick = { via = null; pick = false })
-                            carriers.forEach { n ->
-                                DropdownMenuItem(text = { Text(n.name, maxLines = 1) }, onClick = { via = n; pick = false })
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(enabled = url.isNotBlank(), onClick = { onAdd(name, url, via) }) { Text("导入") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
 }
 
 @Composable
@@ -342,4 +327,30 @@ private fun RegisterDialog(vm: MainViewModel, onDismiss: () -> Unit) {
             TextButton(onClick = { onDismiss(); vm.register(false) }) { Text("直接注册") }
         },
     )
+}
+
+/** Display label for a node type. */
+fun protoName(t: String): String = when (t.lowercase()) {
+    "ss" -> "SS"
+    "ssr" -> "SSR"
+    "vmess" -> "VMess"
+    "vless" -> "VLESS"
+    "trojan" -> "Trojan"
+    "anytls" -> "AnyTLS"
+    "naive" -> "Naive"
+    "mieru" -> "Mieru"
+    "sudoku" -> "Sudoku"
+    "snell" -> "Snell"
+    "hysteria" -> "Hysteria"
+    "hysteria2" -> "Hy2"
+    "tuic" -> "TUIC"
+    "shadowquic" -> "ShadowQUIC"
+    "wireguard" -> "WireGuard"
+    "ssh" -> "SSH"
+    "masque" -> "MASQUE"
+    "trusttunnel" -> "TrustTunnel"
+    "openvpn" -> "OpenVPN"
+    "http" -> "HTTP"
+    "socks5" -> "SOCKS5"
+    else -> t
 }

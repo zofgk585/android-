@@ -20,6 +20,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/xhwarp/warp-client/internal/cache"
+	skycore "github.com/xhwarp/warp-client/internal/core"
 	"io"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,6 +133,8 @@ func runSky(args []string) int {
 		return skyRun(ctx, rest)
 	case "clear-cache":
 		return skyClearCache(rest)
+	case "delay":
+		return skyDelay(ctx, rest)
 	}
 	return skyFail(fmt.Errorf("sky: unknown subcommand %q", sub))
 }
@@ -353,9 +357,13 @@ func skySubFetch(ctx context.Context, args []string) int {
 	proxy := fs.String("proxy", "", "")
 	viaNode := fs.String("via-node", "", "")
 	corePath := fs.String("core", "", "")
+	name := fs.String("name", "", "")
+	oUser := fs.String("ovpn-user", "", "")
+	oPass := fs.String("ovpn-pass", "", "")
 	if err := fs.Parse(args); err != nil {
 		return skyFail(err)
 	}
+	subNodeName, ovpnUser, ovpnPass = strings.TrimSpace(*name), *oUser, *oPass
 	isURL := strings.HasPrefix(strings.ToLower(*u), "http://") || strings.HasPrefix(strings.ToLower(*u), "https://")
 	if isURL && *viaNode != "" {
 		skyLog("经节点获取订阅…")
@@ -403,7 +411,10 @@ func skySubFetch(ctx context.Context, args []string) int {
 		}
 		nodes = append(nodes, p)
 	}
-	skyEmit("nodes", map[string]any{"nodes": nodes, "count": len(nodes)})
+	if len(nodes) == 0 {
+		return skyFail(errors.New("没有可用的节点（类型不受支持或内容为空）"))
+	}
+	skyEmit("nodes", map[string]any{"nodes": nodes, "count": len(nodes), "skipped": parsed.Skipped})
 	return 0
 }
 
@@ -1268,4 +1279,207 @@ func skyClearCache(args []string) int {
 	}
 	skyEmit("cleared", map[string]any{"what": *what, "removed": removed})
 	return 0
+}
+
+// skyDelay measures every node with a real handshake through a throwaway core
+// (mihomo's group delay API), so UDP protocols (Hysteria, TUIC, WireGuard,
+// MASQUE…) get a real number instead of a TCP connect that can never succeed.
+// Nodes the subscription chains (front) go through -via when given. It only
+// reports numbers; nothing is selected.
+func skyDelay(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("delay", flag.ContinueOnError)
+	file := fs.String("nodes", "", "")
+	corePath := fs.String("core", "", "")
+	viaFile := fs.String("via", "", "")
+	timeout := fs.Int("timeout", 5000, "")
+	testURL := fs.String("url", "http://www.gstatic.com/generate_204", "")
+	conc := fs.Int("c", 8, "")
+	if err := fs.Parse(args); err != nil {
+		return skyFail(err)
+	}
+	data, err := os.ReadFile(*file)
+	if err != nil {
+		return skyFail(err)
+	}
+	var nodes []ProxySpec
+	if err := json.Unmarshal(data, &nodes); err != nil {
+		return skyFail(err)
+	}
+	var via *ProxySpec
+	if *viaFile != "" {
+		if b, err := os.ReadFile(*viaFile); err == nil {
+			var v ProxySpec
+			if json.Unmarshal(b, &v) == nil && v.Name != "" {
+				via = &v
+			}
+		}
+	}
+	out := map[string]int64{}
+	var list []ProxySpec
+	names := map[string]bool{}
+	for _, n := range nodes {
+		if n.Name == "" || names[n.Name] {
+			continue
+		}
+		names[n.Name] = true
+		out[n.Name] = -1
+		if n.Front != "" {
+			if via == nil {
+				continue // needs a front node the user has not chosen
+			}
+			c := n
+			c.Fields = map[string]any{}
+			for k, v := range n.Fields {
+				c.Fields[k] = v
+			}
+			c.Fields["dialer-proxy"] = via.Name
+			n = c
+		}
+		list = append(list, n)
+	}
+	if via != nil && !names[via.Name] {
+		v := *via
+		v.Front = ""
+		list = append([]ProxySpec{v}, list...)
+	}
+	if len(list) == 0 {
+		skyEmit("ping", map[string]any{"result": out})
+		return 0
+	}
+	var api int
+	var stop func()
+	for attempt := 0; ; attempt++ {
+		var coreOut string
+		var bad int
+		api, stop, coreOut, err = skyDelayCore(ctx, *corePath, list)
+		if err == nil {
+			break
+		}
+		// One malformed node makes mihomo refuse the whole file ("proxy N: …").
+		// Drop it, mark it failed, and start again without it.
+		if m := skyProxyIdxRe.FindStringSubmatch(coreOut); m != nil && attempt < 20 {
+			bad, _ = strconv.Atoi(m[1])
+			if bad >= 0 && bad < len(list) {
+				skyLog(fmt.Sprintf("节点「%s」配置无效，已跳过：%s", list[bad].Name, skyLastLines(coreOut, 1)))
+				list = append(list[:bad:bad], list[bad+1:]...)
+				if len(list) == 0 {
+					skyEmit("ping", map[string]any{"result": out})
+					return 0
+				}
+				continue
+			}
+		}
+		return skyFail(err)
+	}
+	defer stop()
+	skyLog(fmt.Sprintf("真实握手测试 %d 个节点…", len(list)))
+	// A handful at a time: dozens of WireGuard/WARP handshakes fired at once
+	// from one address get dropped, which made healthy nodes look dead.
+	res := skyDelayAll(ctx, api, list, *testURL, time.Duration(*timeout)*time.Millisecond, *conc)
+	for name, ms := range res {
+		if _, ok := out[name]; ok && ms > 0 {
+			out[name] = ms
+		}
+	}
+	skyEmit("ping", map[string]any{"result": out})
+	return 0
+}
+
+var skyProxyIdxRe = regexp.MustCompile(`proxy (\d+): `)
+
+// skyDelayCore starts a core holding list in one select group and returns its
+// API port. On failure the core's output is returned for diagnosis.
+func skyDelayCore(ctx context.Context, corePath string, list []ProxySpec) (int, func(), string, error) {
+	mixed, err := freeTCPPort()
+	if err != nil {
+		return 0, nil, "", err
+	}
+	api, err := freeTCPPort()
+	if err != nil {
+		return 0, nil, "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\n", mixed)
+	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", api)
+	b.WriteString("mode: rule\nlog-level: warning\nipv6: false\n")
+	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n")
+	b.WriteString("  proxy-server-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - 1.1.1.1\n    - 8.8.8.8\n")
+	b.WriteString("proxies:\n")
+	writeProxySpecs(&b, list)
+	b.WriteString("proxy-groups:\n  - name: SKY-DELAY\n    type: select\n    proxies:\n")
+	for _, n := range list {
+		fmt.Fprintf(&b, "      - %q\n", n.Name)
+	}
+	b.WriteString("rules:\n  - MATCH,DIRECT\n")
+	home, err := appDir()
+	if err != nil {
+		return 0, nil, "", err
+	}
+	work := filepath.Join(home, "sky-delay")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		return 0, nil, "", err
+	}
+	cfgPath := filepath.Join(work, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
+		return 0, nil, "", err
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(cctx, corePath, "-d", work, "-f", cfgPath)
+	var coreOut strings.Builder
+	cmd.Stdout = &skyTail{b: &coreOut}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return 0, nil, "", fmt.Errorf("启动核心失败: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	stop := func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			cancel()
+		}
+	}
+	if err := skyWaitPort(ctx, api, 20*time.Second, done); err != nil {
+		stop()
+		return 0, nil, coreOut.String(), fmt.Errorf("%v；核心输出：%s", err, skyLastLines(coreOut.String(), 2))
+	}
+	return api, stop, "", nil
+}
+
+// skyDelayAll runs /proxies/{name}/delay for every node, conc at a time, and
+// retries a failed node once (first handshakes are often dropped).
+func skyDelayAll(ctx context.Context, api int, list []ProxySpec, testURL string, timeout time.Duration, conc int) map[string]int64 {
+	if conc <= 0 {
+		conc = 8
+	}
+	out := map[string]int64{}
+	var mu sync.Mutex
+	sem := make(chan struct{}, conc)
+	var wg sync.WaitGroup
+	total, done := len(list), 0
+	for _, n := range list {
+		name := n.Name
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ms := int64(-1)
+			for try := 0; try < 2 && ms < 0; try++ {
+				if v, err := skycore.ProxyDelayTimeout(api, name, testURL, timeout); err == nil && v > 0 {
+					ms = v
+				}
+			}
+			mu.Lock()
+			out[name] = ms
+			done++
+			skyEmit("progress", map[string]any{"done": done, "total": total})
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return out
 }

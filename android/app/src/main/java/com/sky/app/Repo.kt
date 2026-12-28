@@ -105,6 +105,21 @@ object Repo {
         return false
     }
 
+    const val MAX_IMPORT_BYTES = 4 * 1024 * 1024
+    val RESERVED_NAMES = setOf(
+        "warp", "psiphon", "openvpn exit", "direct", "reject", "global", "pass",
+        "compatible", "probe", "sub-base", "sub-exit", "sky-delay",
+    )
+
+    /** Mirrors the engine's sanitizeName: names go into YAML and rule targets. */
+    fun cleanNodeName(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) {
+            sb.append(if (Character.isLetterOrDigit(ch) || ch == '-' || ch == '_' || ch == '.' || ch == ' ') ch else ' ')
+        }
+        return sb.toString().trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").take(44)
+    }
+
     // ---- Cache clearing: drop stale data, then fetch it again. Never changes a selection. ----
 
     private fun connected(): Boolean = VpnState.session.value.phase.let { it != Phase.IDLE }
@@ -312,7 +327,52 @@ object Repo {
 
     // ---- Subscriptions ----
 
-    fun addSubscription(name: String, url: String, via: Node? = null) = launchOp { doFetchSub(null, name, url, via?.raw) }
+    fun addSubscription(name: String, url: String, via: Node? = null) = launchOp {
+        val t = url.trim()
+        val remote = t.startsWith("http://", true) || t.startsWith("https://", true)
+        if (remote && !t.contains('\n')) {
+            doFetchSub(null, name, t, via?.raw)
+        } else {
+            // Pasted / scanned node links or config text: kept on the device.
+            importLocal(name, t.toByteArray(), "", "", null)
+        }
+    }
+
+    /** Imports a file the user picked (Clash YAML, base64, links, WireGuard .conf, OpenVPN .ovpn). */
+    fun importFile(name: String, uri: android.net.Uri, fileName: String, ovpnUser: String, ovpnPass: String) = launchOp {
+        _busy.value = "读取文件…"
+        val bytes = withContext(Dispatchers.IO) {
+            runCatching {
+                app.contentResolver.openInputStream(uri)?.use { ins ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = ins.read(chunk)
+                        if (n < 0) break
+                        buf.write(chunk, 0, n)
+                        if (buf.size() > MAX_IMPORT_BYTES) return@runCatching null
+                    }
+                    buf.toByteArray()
+                }
+            }.getOrNull()
+        }
+        if (bytes == null) {
+            _toast.value = "无法读取文件，或文件超过 4 MB"
+            return@launchOp
+        }
+        importLocal(name.ifBlank { fileName.substringBeforeLast('.').ifBlank { fileName } }, bytes, ovpnUser, ovpnPass, fileName)
+    }
+
+    private suspend fun importLocal(name: String, bytes: ByteArray, ovpnUser: String, ovpnPass: String, fileName: String?) {
+        val id = UUID.randomUUID().toString().take(8)
+        val f = localFile(id)
+        withContext(Dispatchers.IO) { f.parentFile?.mkdirs(); f.writeBytes(bytes) }
+        val display = name.ifBlank { fileName ?: "导入 ${_subs.value.size + 1}" }
+        val ok = doFetchSub(null, display, Subscription.LOCAL_PREFIX + id, null, newId = id, ovpnUser = ovpnUser, ovpnPass = ovpnPass)
+        if (!ok) withContext(Dispatchers.IO) { f.delete() }
+    }
+
+    private fun localFile(id: String) = File(File(app.filesDir, "subs"), "$id.txt")
 
     fun refreshSub(id: String) {
         val s = _subs.value.firstOrNull { it.id == id } ?: return
@@ -320,14 +380,36 @@ object Repo {
     }
 
     fun deleteSub(id: String) {
+        val s = _subs.value.firstOrNull { it.id == id }
         _subs.value = _subs.value.filterNot { it.id == id }
         prefs.saveSubs(_subs.value)
+        if (s?.local == true) localFile(id).delete()
         if (_settings.value.subId == id) update { it.copy(subId = "", nodeName = "") }
     }
 
-    private suspend fun doFetchSub(id: String?, name: String, url: String, via: JSONObject? = null): Boolean {
-        val args = mutableListOf("sub-fetch", "-url", url.trim(), "-ua", _settings.value.userAgent)
-        val isUrl = url.trim().startsWith("http://", true) || url.trim().startsWith("https://", true)
+    private suspend fun doFetchSub(
+        id: String?, name: String, url: String, via: JSONObject? = null,
+        newId: String? = null, ovpnUser: String? = null, ovpnPass: String? = null,
+    ): Boolean {
+        val old = id?.let { i -> _subs.value.firstOrNull { it.id == i } }
+        val subId = id ?: newId ?: UUID.randomUUID().toString().take(8)
+        val user = ovpnUser ?: old?.ovpnUser ?: ""
+        val pass = ovpnPass ?: old?.ovpnPass ?: ""
+        val args = mutableListOf<String>()
+        val isLocal = url.startsWith(Subscription.LOCAL_PREFIX)
+        val isUrl = !isLocal && (url.trim().startsWith("http://", true) || url.trim().startsWith("https://", true))
+        if (isLocal) {
+            val f = localFile(url.removePrefix(Subscription.LOCAL_PREFIX))
+            if (!f.exists()) {
+                _toast.value = "本地导入的原文件已丢失，无法更新"
+                return false
+            }
+            args += listOf("sub-fetch", "-file", f.absolutePath, "-name", name)
+            _busy.value = "解析「$name」…"
+        } else {
+            args += listOf("sub-fetch", "-url", url.trim(), "-ua", _settings.value.userAgent, "-name", name)
+        }
+        if (user.isNotEmpty()) args += listOf("-ovpn-user", user, "-ovpn-pass", pass)
         val phase = VpnState.session.value.phase
         if (isUrl && via != null) {
             // Fetched through the node the user chose for this subscription.
@@ -339,7 +421,7 @@ object Repo {
             // Sky itself is excluded from its tunnel; go through the live session.
             args += listOf("-proxy", "http://127.0.0.1:$SESSION_MIXED_PORT")
             _busy.value = "经当前连接获取订阅…"
-        } else {
+        } else if (isUrl) {
             _busy.value = "获取订阅…"
         }
         val r = Engine.call(app, *args.toTypedArray()) { VpnState.log(it) }
@@ -348,20 +430,71 @@ object Repo {
             return false
         }
         val arr = r.optJSONArray("nodes") ?: JSONArray()
-        val nodes = (0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }
-        val subId = id ?: UUID.randomUUID().toString().take(8)
+        val renames = old?.renames ?: emptyMap()
+        val nodes = applyRenames((0 until arr.length()).map { Node.from(arr.getJSONObject(it)) }, renames)
         val displayName = name.ifBlank { defaultSubName(url) }
-        val sub = Subscription(subId, displayName, url.trim(), nodes, System.currentTimeMillis(), via)
-        _subs.value = if (id == null) _subs.value + sub else _subs.value.map { if (it.id == id) sub else it }
+        val sub = Subscription(subId, displayName, url.trim(), nodes, System.currentTimeMillis(), via, renames, user, pass)
+        _subs.value = if (old == null) _subs.value + sub else _subs.value.map { if (it.id == subId) sub else it }
         prefs.saveSubs(_subs.value)
         val cur = _settings.value
-        _toast.value = if (cur.subId == subId && nodes.none { it.name == cur.nodeName })
-            "所选节点「${cur.nodeName}」已不在订阅中" else "${nodes.size} 个节点"
+        val skipped = r.optInt("skipped")
+        _toast.value = when {
+            cur.subId == subId && nodes.none { it.name == cur.nodeName } -> "所选节点「${cur.nodeName}」已不在订阅中"
+            skipped > 0 -> "${nodes.size} 个节点（跳过 $skipped 个不支持的）"
+            else -> "${nodes.size} 个节点"
+        }
         return true
+    }
+
+    /** Re-applies the user's renames after an update; a rename that would collide is skipped. */
+    private fun applyRenames(nodes: List<Node>, renames: Map<String, String>): List<Node> {
+        if (renames.isEmpty()) return nodes
+        val used = nodes.map { it.name }.toMutableSet()
+        return nodes.map { n ->
+            val want = renames[n.name] ?: return@map n
+            if (want == n.name || want in used) return@map n
+            used.remove(n.name); used.add(want)
+            n.renamed(want)
+        }
+    }
+
+    /** Renames one node. Returns an error message, or null when done. */
+    fun renameNode(subId: String, current: String, wanted: String): String? {
+        val s = _subs.value.firstOrNull { it.id == subId } ?: return "订阅不存在"
+        val node = s.nodes.firstOrNull { it.name == current } ?: return "节点不存在"
+        val cur = _settings.value
+        val inUse = VpnState.session.value.phase != Phase.IDLE &&
+            ((cur.subId == subId && cur.nodeName == current) || (cur.subViaSub == subId && cur.subVia == current))
+        if (inUse) return "节点正在使用，断开后再改名"
+        val name = cleanNodeName(wanted)
+        if (name.isEmpty()) return "名称不能为空（只保留文字、数字、空格和 - _ .）"
+        if (name.lowercase() in RESERVED_NAMES) return "「$name」是保留名，换一个"
+        if (name != current && s.nodes.any { it.name == name }) return "同一订阅里已有「$name」"
+        if (name == current) return null
+        val nodes = s.nodes.map { if (it.name == current) it.renamed(name) else it }
+        val renames = s.renames.toMutableMap().apply { put(node.orig, name) }
+        _subs.value = _subs.value.map { if (it.id == subId) it.copy(nodes = nodes, renames = renames) else it }
+        prefs.saveSubs(_subs.value)
+        val m = _pings.value.toMutableMap()
+        m.remove("$subId/$current")?.let { m["$subId/$name"] = it }
+        _pings.value = m
+        prefs.savePings(m)
+        if (cur.subId == subId && cur.nodeName == current) update { it.copy(nodeName = name) }
+        if (cur.subViaSub == subId && cur.subVia == current) update { it.copy(subVia = name) }
+        return null
+    }
+
+    fun renameSub(subId: String, wanted: String): String? {
+        val name = wanted.trim().take(40)
+        if (name.isEmpty()) return "名称不能为空"
+        _subs.value = _subs.value.map { if (it.id == subId) it.copy(name = name) else it }
+        prefs.saveSubs(_subs.value)
+        return null
     }
 
     fun pingSub(id: String, onlyOk: Boolean) = launchOp { doPing(id, onlyOk) }
 
+    /** Real handshake test through a throwaway core; falls back to a TCP connect test. */
     private suspend fun doPing(id: String, onlyOk: Boolean) {
         val s = _subs.value.firstOrNull { it.id == id } ?: return
         val okNodes = s.nodes.filter { (_pings.value["$id/${it.name}"] ?: -1) >= 0 }
@@ -369,12 +502,31 @@ object Repo {
         _busy.value = "测试 ${nodes.size} 个节点…"
         val f = File(app.cacheDir, "ping-nodes.json")
         withContext(Dispatchers.IO) { f.writeText(JSONArray().apply { nodes.forEach { put(it.raw) } }.toString()) }
-        val r = Engine.call(app, "ping", "-nodes", f.absolutePath)
+        val args = mutableListOf("delay", "-nodes", f.absolutePath, "-core", Engine.coreBin(app))
+        val cur = _settings.value
+        if (cur.subVia.isNotEmpty() && nodes.any { it.front.isNotEmpty() }) {
+            val viaSub = _subs.value.firstOrNull { it.id == cur.subViaSub } ?: s
+            viaSub.nodes.firstOrNull { it.name == cur.subVia }?.let { v ->
+                val vf = File(app.cacheDir, "ping-via.json")
+                withContext(Dispatchers.IO) { vf.writeText(v.raw.toString()) }
+                args += listOf("-via", vf.absolutePath)
+            }
+        }
+        var r = Engine.call(
+            app, *args.toTypedArray(),
+            onProgress = { p -> _busy.value = "测试节点 ${p.optInt("done")}/${p.optInt("total")}" },
+        ) { VpnState.log(it) }
+        if (r.optString("event") != "ping") {
+            VpnState.log("真实测试失败，改用 TCP 测试：" + r.optString("msg"))
+            r = Engine.call(app, "ping", "-nodes", f.absolutePath)
+        }
         val res = r.optJSONObject("result") ?: JSONObject()
         val m = _pings.value.toMutableMap()
         res.keys().forEach { k -> m["$id/$k"] = res.optLong(k, -1) }
         _pings.value = m
         prefs.savePings(m)
+        val ok = res.keys().asSequence().count { res.optLong(it, -1) > 0 }
+        _toast.value = "$ok/${res.length()} 可用"
     }
 
     fun selectNode(subId: String, node: String) = update { it.copy(mode = "sub", subId = subId, nodeName = node) }

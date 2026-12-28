@@ -33,6 +33,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun testVPNGate(sel: Repo.TestScope) = Repo.testVPNGate(sel)
     fun pinVPNGate(node: JSONObject?) = Repo.pinVPNGate(node)
     fun addSubscription(name: String, url: String, via: Node? = null) = Repo.addSubscription(name, url, via)
+    fun importFile(name: String, uri: android.net.Uri, fileName: String, ovpnUser: String, ovpnPass: String) =
+        Repo.importFile(name, uri, fileName, ovpnUser, ovpnPass)
+    fun renameNode(subId: String, current: String, wanted: String): String? = Repo.renameNode(subId, current, wanted)
+    fun renameSub(subId: String, wanted: String): String? = Repo.renameSub(subId, wanted)
     fun refreshSub(id: String) = Repo.refreshSub(id)
     fun deleteSub(id: String) = Repo.deleteSub(id)
     fun pingSub(id: String, onlyOk: Boolean) = Repo.pingSub(id, onlyOk)

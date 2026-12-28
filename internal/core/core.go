@@ -350,6 +350,28 @@ func ProxyDelay(apiPort int, name, testURL string) (int64, error) {
 	return body.Delay, nil
 }
 
+// ProxyDelayTimeout is ProxyDelay with a caller-chosen per-probe timeout.
+func ProxyDelayTimeout(apiPort int, name, testURL string, timeout time.Duration) (int64, error) {
+	base := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/proxies/" + url.PathEscape(name) + "/delay"
+	client := httpClient(timeout + 3*time.Second)
+	u := base + "?url=" + url.QueryEscape(testURL) + "&timeout=" + strconv.FormatInt(timeout.Milliseconds(), 10)
+	resp, err := client.Get(u)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("core: delay %d", resp.StatusCode)
+	}
+	var body struct {
+		Delay int64 `json:"delay"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, err
+	}
+	return body.Delay, nil
+}
+
 // ProxyGroupDelay asks the core to test every proxy of a group in one call.
 // This is the same endpoint Clash clients (Clash Party / mihomo-party, Clash
 // Verge) use for their 延迟测试: the core schedules the probes itself with its
