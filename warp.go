@@ -63,6 +63,8 @@ const (
 const (
 	tunPrefixIPv4 = "198.18.0.1/30"
 	tunPrefixIPv6 = "fdfe:dcba:9876::1/126"
+	// androidTunIPv6 is the VpnService's IPv6 address (SkyVpnService).
+	androidTunIPv6 = "fd53:6b79::1/126"
 )
 
 // -jc/-jmin/-jmax/-i1 override these in place (flags.go), so var not const.

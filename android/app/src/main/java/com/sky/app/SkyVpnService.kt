@@ -88,7 +88,7 @@ class SkyVpnService : VpnService() {
                 .setSession("Sky")
                 .setMtu(spec.optInt("mtu", 1280).takeIf { it > 0 } ?: 1280)
                 .addAddress("198.18.0.1", 30)
-                .addAddress("fdfe:dcba:9876::1", 126)
+                .addAddress("fd53:6b79::1", 126) // outside other apps' fake-ip range fdfe:dcba:9876::/48
                 .addDnsServer("198.18.0.2")
             // A WireGuard node may ask for only part of the address space
             // (AllowedIPs); everything else stays on the normal network.

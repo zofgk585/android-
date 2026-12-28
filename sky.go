@@ -542,6 +542,22 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 			}
 			sp.Node = n
 		}
+		if sp.Node.Type == "wireguard" {
+			if _, ok := sp.Node.Fields["mtu"]; !ok {
+				// Phone links often cannot carry the 1408-byte default; an
+				// oversize datagram shows up as "read: message too long".
+				n := sp.Node
+				n.Fields = map[string]any{}
+				for k, v := range sp.Node.Fields {
+					n.Fields[k] = v
+				}
+				n.Fields["mtu"] = 1280
+				sp.Node = n
+			}
+		}
+		if sp.VPNGate != nil && isV6OnlyWG(sp.Node) {
+			return nil, o, errors.New("纯 IPv6 节点无法接 VPN Gate 出口（VPN Gate 只有 IPv4 地址），请把出口改回「节点直出」")
+		}
 		o.customProxies = []ProxySpec{sp.Node}
 		o.activeProxy = sp.Node.Name
 		if sp.Via != nil && sp.Via.Name != "" && sp.Via.Name != sp.Node.Name {
@@ -637,7 +653,7 @@ func skyRun(ctx context.Context, args []string) int {
 	// Fake-IP addresses (198.18.0.0/15) cached by apps from another proxy app
 	// (FlClash etc.) can never be mapped back to a name here; refuse them at once
 	// so the app re-resolves instead of hanging on a dead dial.
-	cfg = []byte(strings.Replace(string(cfg), "\nrules:\n", "\nrules:\n  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve\n", 1))
+	cfg = []byte(strings.Replace(string(cfg), "\nrules:\n", "\nrules:\n  - IP-CIDR,198.18.0.0/15,REJECT,no-resolve\n  - IP-CIDR6,fdfe:dcba:9876::/48,REJECT,no-resolve\n", 1))
 	// A core from the previous session can still hold the resolver port for a
 	// moment after it was told to quit; take a free one instead of colliding.
 	if port := skyFreeLocalPort(); port > 0 {
