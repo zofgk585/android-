@@ -1037,6 +1037,9 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 			// only reads/writes the fd it inherited. DNS is always hijacked so the
 			// resolver the VpnService advertises lands in mihomo.
 			fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  file-descriptor: %d\n  auto-route: false\n  auto-detect-interface: false\n  inet4-address: [%s]\n  dns-hijack:\n    - any:53\n", tunStack, tunMTU, opts.androidTunFD, tunPrefixIPv4)
+			if opts.ipFamily() != famV4 || opts.coreIPv6 {
+				fmt.Fprintf(b, "  inet6-address: [%s]\n", tunPrefixIPv6)
+			}
 		} else {
 			fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n  inet4-address: [%s]\n  inet6-address: [%s]\n", tunStack, tunMTU, tunPrefixIPv4, tunPrefixIPv6)
 		}

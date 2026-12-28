@@ -136,7 +136,19 @@ fun SettingsScreen(vm: MainViewModel, pad: PaddingValues, open: (String) -> Unit
                 Segmented(listOf("global" to "全局", "bypass" to "绕过大陆"), s.proxyMode) { v -> vm.update { it.copy(proxyMode = v) } }
                 Divider()
                 Label("IPv6")
-                Segmented(listOf("block" to "拦截", "warp" to "经 WARP"), if (s.warpV6) "warp" else "block") { v -> vm.update { it.copy(warpV6 = v == "warp") } }
+                Segmented(listOf("block" to "关闭", "warp" to "开启"), if (s.warpV6) "warp" else "block") { v -> vm.update { it.copy(warpV6 = v == "warp") } }
+                Text(
+                    if (s.warpV6) "IPv4 和 IPv6 都经节点（双栈）。节点本身不支持 IPv6 时，IPv6 网站会打不开。"
+                    else "拦截 IPv6，应用自动改走 IPv4，避免 IPv6 绕过代理。",
+                    color = cs.onSurfaceVariant, fontSize = 12.sp,
+                )
+                Divider()
+                SwitchRow(
+                    "WireGuard 按 AllowedIPs 分流",
+                    if (s.wgSplit) "跟官方客户端一样：只有 AllowedIPs 里的地址走节点（例如纯 IPv6 节点只走 IPv6，IPv4 直连）"
+                    else "所有流量都经节点；纯 IPv6 节点要靠 NAT64/DNS64 才能访问 IPv4 网站",
+                    s.wgSplit,
+                ) { v -> vm.update { it.copy(wgSplit = v) } }
                 Divider()
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

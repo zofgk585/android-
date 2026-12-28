@@ -82,6 +82,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val node = sub.nodes.firstOrNull { it.name == s.nodeName } ?: return null to "所选节点已不存在"
             spec.put("node", node.raw)
             label = node.name
+            if (node.type == "wireguard" && s.wgSplit) wgRoutes(node)?.let { (r4, r6, dns) ->
+                // Route only the node's AllowedIPs, like the official WireGuard app.
+                spec.put("routes4", org.json.JSONArray(r4)).put("routes6", org.json.JSONArray(r6))
+                if (r6.isNotEmpty()) spec.put("warp_v6", true)
+                if (r4.isEmpty()) {
+                    spec.put("dns", dns)
+                    label += "（仅 IPv6）"
+                } else if (r6.isEmpty()) {
+                    label += "（仅 IPv4）"
+                } else {
+                    label += "（按 AllowedIPs）"
+                }
+            }
             // A front node only applies to nodes the subscription itself chains
             // (dialer-proxy); every other node connects directly.
             if (node.front.isNotEmpty()) {
@@ -104,6 +117,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             spec.put("label", label)
         }
         return spec to ""
+    }
+
+    /**
+     * The VPN routes a WireGuard node's AllowedIPs ask for, or null when they
+     * cover everything (or are absent). Third value: resolvers usable inside an
+     * IPv6-only tunnel (the node's own IPv6 DNS, else public ones).
+     */
+    private fun wgRoutes(node: Node): Triple<List<String>, List<String>, String>? {
+        val f = node.raw.optJSONObject("Fields") ?: return null
+        val a = f.optJSONArray("allowed-ips") ?: return null
+        val all = (0 until a.length()).map { a.optString(it).trim() }.filter { it.contains('/') }
+        if (all.isEmpty()) return null
+        val v4 = all.filter { !it.contains(':') }
+        val v6 = all.filter { it.contains(':') }
+        val full4 = "0.0.0.0/0" in v4 || ("0.0.0.0/1" in v4 && "128.0.0.0/1" in v4)
+        val full6 = "::/0" in v6 || ("::/1" in v6 && "8000::/1" in v6)
+        if (full4 && full6) return null
+        val r4 = if (full4) listOf("0.0.0.0/0") else v4
+        val r6 = if (full6) listOf("::/0") else v6
+        val d = f.optJSONArray("dns")
+        val dns6 = (0 until (d?.length() ?: 0)).map { d!!.optString(it).trim() }.filter { it.contains(':') }
+        val dns = (dns6.ifEmpty { listOf("2606:4700:4700::1111", "2001:4860:4860::8888") }).joinToString(", ")
+        return Triple(r4, r6, dns)
     }
 
     fun startVpn(): String {

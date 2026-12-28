@@ -88,11 +88,21 @@ class SkyVpnService : VpnService() {
                 .setSession("Sky")
                 .setMtu(spec.optInt("mtu", 1280).takeIf { it > 0 } ?: 1280)
                 .addAddress("198.18.0.1", 30)
-                .addRoute("0.0.0.0", 0)
                 .addAddress("fdfe:dcba:9876::1", 126)
-                .addRoute("::", 0)
                 .addDnsServer("198.18.0.2")
-                .establish()
+            // A WireGuard node may ask for only part of the address space
+            // (AllowedIPs); everything else stays on the normal network.
+            val r4 = spec.optJSONArray("routes4")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+            val r6 = spec.optJSONArray("routes6")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+            if (r4 == null) b.addRoute("0.0.0.0", 0) else {
+                b.addRoute("198.18.0.2", 32) // Sky's resolver is always inside the tunnel
+                r4.forEach { r -> runCatching { b.addRoute(r.substringBefore('/'), r.substringAfter('/').toInt()) } }
+            }
+            if (r6 == null) b.addRoute("::", 0) else {
+                r6.forEach { r -> runCatching { b.addRoute(r.substringBefore('/'), r.substringAfter('/').toInt()) } }
+            }
+            if (r4 != null || r6 != null) VpnState.log("按 AllowedIPs 分流：IPv4 " + (r4?.joinToString().takeUnless { it.isNullOrEmpty() } ?: "直连") + "；IPv6 " + (r6?.joinToString().takeUnless { it.isNullOrEmpty() } ?: "直连"))
+            b.establish()
         } catch (e: Exception) {
             null
         }

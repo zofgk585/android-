@@ -496,7 +496,7 @@ func skyRenderConfig(ctx context.Context, sp skySpec) ([]byte, options, error) {
 	if sp.MTU > 0 {
 		o.mtu = sp.MTU
 	}
-	if sp.Mode != "sub" && sp.WarpV6 && sp.VPNGate == nil {
+	if sp.WarpV6 && sp.VPNGate == nil {
 		o.family = famBoth
 	} else {
 		o.family = famV4
@@ -763,6 +763,20 @@ func skyRun(ctx context.Context, args []string) int {
 	}
 	if err != nil {
 		st, err = fetchSessionProbe(o.mixedPort, o.ipFamily())
+	}
+	// UDP-handshake nodes (WireGuard, Hysteria, TUIC…) can need a few seconds
+	// for their first handshake; keep checking the SAME node for a while
+	// before calling the connect failed. Nothing is ever swapped.
+	for deadline := time.Now().Add(20 * time.Second); err != nil && sp.Mode == "sub" && time.Now().Before(deadline); {
+		select {
+		case <-coreDone:
+			deadline = time.Now()
+			continue
+		case <-time.After(2 * time.Second):
+		}
+		if st, err = skyTrace(o.mixedPort); err != nil {
+			st, err = fetchSessionProbe(o.mixedPort, o.ipFamily())
+		}
 	}
 	if err != nil {
 		stopCore()

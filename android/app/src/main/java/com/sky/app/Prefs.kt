@@ -127,7 +127,8 @@ data class Settings(
     val dns: String = "",
     val userAgent: String = "clash.meta",
     val noticeAccepted: Boolean = false,
-    val warpV6: Boolean = false,           // carry IPv6 through WARP; off = refuse IPv6
+    val warpV6: Boolean = false,           // carry IPv6 through the tunnel (WARP or node); off = refuse IPv6
+    val wgSplit: Boolean = true,           // WireGuard nodes: only route their AllowedIPs (like the official app)
     val autoUpdate: Boolean = false,       // periodic refresh + test of every node list
     val autoMode: String = "interval",     // interval | usage | open
     val autoHours: Int = 4,
@@ -160,6 +161,7 @@ class Prefs(context: Context) {
         userAgent = sp.getString("userAgent", "clash.meta")!!,
         noticeAccepted = sp.getBoolean("noticeAccepted", false),
         warpV6 = sp.getBoolean("warpV6", false),
+        wgSplit = sp.getBoolean("wgSplit", true),
         autoUpdate = sp.getBoolean("autoUpdate", false),
         autoMode = sp.getString("autoMode", "interval")!!,
         autoHours = sp.getInt("autoHours", 4),
@@ -182,6 +184,7 @@ class Prefs(context: Context) {
             .putInt("failLimit", s.failLimit).putString("dns", s.dns)
             .putString("userAgent", s.userAgent).putBoolean("noticeAccepted", s.noticeAccepted)
             .putBoolean("warpV6", s.warpV6)
+            .putBoolean("wgSplit", s.wgSplit)
             .putBoolean("autoUpdate", s.autoUpdate).putString("autoMode", s.autoMode)
             .putInt("autoHours", s.autoHours).putBoolean("hideDead", s.hideDead)
             .putBoolean("subExit", s.subExit).putString("subVia", s.subVia).putString("subViaSub", s.subViaSub).putString("appMode", s.appMode).putStringSet("apps", s.apps)
