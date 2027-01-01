@@ -5,9 +5,11 @@ package main
 import (
 	"math"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 )
 
 // ---------------------------------------------------------------------------
@@ -32,11 +34,10 @@ func (u *natUI) strokeRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, ra
 	if diagFile != "" {
 		defer u.span("描边", time.Now())
 	}
-	p := u.pen(col)
+	p := u.linePen(col)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawRoundedRectanglePixels(p, r, walk.Size{Width: u.s(rad), Height: u.s(rad)})
 }
 
@@ -84,29 +85,67 @@ type brushEntry struct {
 	gen uint32
 }
 
-// sweepBrushes drops cached brushes that no frame has asked for since the frame
-// before last, and advances the generation. Called once per frame.
+type penEntry struct {
+	p   *walk.CosmeticPen
+	gen uint32
+}
+
+type penWKey struct {
+	col walk.Color
+	w   int
+}
+
+type penWEntry struct {
+	p   *walk.GeometricPen
+	gen uint32
+}
+
+// sweepBrushes drops cached brushes and pens that no frame has asked for since
+// the frame before last, and advances the generation. Called once per frame.
 func (u *natUI) sweepBrushes() {
 	u.brushGen++
-	if len(u.brushCache) < 256 {
-		return
+	if len(u.brushCache) >= 256 {
+		for col, e := range u.brushCache {
+			if u.brushGen-e.gen > 2 {
+				e.b.Dispose()
+				delete(u.brushCache, col)
+			}
+		}
 	}
-	for col, e := range u.brushCache {
-		if u.brushGen-e.gen > 2 {
-			e.b.Dispose()
-			delete(u.brushCache, col)
+	if len(u.penCache) >= 128 {
+		for col, e := range u.penCache {
+			if u.brushGen-e.gen > 2 {
+				e.p.Dispose()
+				delete(u.penCache, col)
+			}
+		}
+	}
+	if len(u.penWCache) >= 128 {
+		for k, e := range u.penWCache {
+			if u.brushGen-e.gen > 2 {
+				e.p.Dispose()
+				delete(u.penWCache, k)
+			}
 		}
 	}
 }
 
-// disposeBrushes releases the paint-path brush cache. Every cached handle names
-// a colour from the palette that just went away, so this runs on a theme change
-// and when the window is torn down — not between frames.
+// disposeBrushes releases the paint-path brush and pen caches. Every cached
+// handle names a colour from the palette that just went away, so this runs on a
+// theme change and when the window is torn down — not between frames.
 func (u *natUI) disposeBrushes() {
 	for _, e := range u.brushCache {
 		e.b.Dispose()
 	}
 	u.brushCache = nil
+	for _, e := range u.penCache {
+		e.p.Dispose()
+	}
+	u.penCache = nil
+	for _, e := range u.penWCache {
+		e.p.Dispose()
+	}
+	u.penWCache = nil
 }
 
 // brush hands back a solid brush or nil. A nil result must never reach a paint
@@ -140,6 +179,46 @@ func (u *natUI) pen(col walk.Color) *walk.CosmeticPen {
 // this call — disposing it would leave a dead handle in brushCache for every
 // later frame that asks for this colour. The cache is what stops the old leak
 // of one GDI handle per thick stroke.
+func (u *natUI) linePen(col walk.Color) *walk.CosmeticPen {
+	if e, ok := u.penCache[col]; ok {
+		e.gen = u.brushGen
+		u.penCache[col] = e
+		return e.p
+	}
+	p, err := walk.NewCosmeticPen(walk.PenSolid, col)
+	if err != nil {
+		return nil
+	}
+	if u.penCache == nil {
+		u.penCache = make(map[walk.Color]penEntry, 64)
+	}
+	u.penCache[col] = penEntry{p: p, gen: u.brushGen}
+	return p
+}
+
+func (u *natUI) linePenW(col walk.Color, w float64) *walk.GeometricPen {
+	iw := int(w + 0.5)
+	k := penWKey{col: col, w: iw}
+	if e, ok := u.penWCache[k]; ok {
+		e.gen = u.brushGen
+		u.penWCache[k] = e
+		return e.p
+	}
+	b := u.fillBrush(col)
+	if b == nil {
+		return nil
+	}
+	p, err := walk.NewGeometricPen(walk.PenSolid, iw, b)
+	if err != nil {
+		return nil
+	}
+	if u.penWCache == nil {
+		u.penWCache = make(map[penWKey]penWEntry, 64)
+	}
+	u.penWCache[k] = penWEntry{p: p, gen: u.brushGen}
+	return p
+}
+
 func (u *natUI) penW(col walk.Color, w float64) *walk.GeometricPen {
 	b := u.fillBrush(col)
 	if b == nil {
@@ -174,11 +253,10 @@ func (u *natUI) shadowRound(c *walk.Canvas, r walk.Rectangle, rad float64, tint 
 // circleStrokeW is a thick circle outline (the connect button's concentric
 // rings, the rate badges).
 func (u *natUI) circleStrokeW(c *walk.Canvas, col walk.Color, cx, cy, r, width float64) {
-	p := u.penW(col, width)
+	p := u.linePenW(col, width)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	if err := c.DrawEllipsePixels(p, u.r(cx-r, cy-r, 2*r, 2*r)); err != nil {
 		// fall through: a failed decorative stroke must not break the frame
 		_ = err
@@ -190,11 +268,10 @@ func (u *natUI) polylineW(c *walk.Canvas, col walk.Color, pts []walk.Point, widt
 	if len(pts) < 2 {
 		return
 	}
-	p := u.penW(col, width)
+	p := u.linePenW(col, width)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawPolylinePixels(p, pts)
 }
 
@@ -223,66 +300,7 @@ func (u *natUI) powerGlyph(c *walk.Canvas, cx, cy, size float64, col walk.Color)
 	u.arcW(c, col, cx, cy, r, w, -62, 242)
 }
 
-// curveSamples turns a series into a dense, smoothed point list: Catmull-Rom
-// interpolation between samples, which is what makes the sparkline read as a
-// flowing curve instead of a zig-zag.
-func (u *natUI) curveSamples(x, y, w, h float64, s []int64, peak int64, steps int) []walk.Point {
-	if len(s) < 2 || peak <= 0 {
-		return nil
-	}
-	px := func(i int) float64 { return x + w*float64(i)/float64(len(s)-1) }
-	pts := make([]walk.Point, 0, len(s)*steps)
-	at := func(i float64) (float64, float64) {
-		i0 := int(math.Floor(i))
-		if i0 < 0 {
-			i0 = 0
-		}
-		if i0 > len(s)-2 {
-			i0 = len(s) - 2
-		}
-		t := i - float64(i0)
-		p0, p1, p2, p3 := i0-1, i0, i0+1, i0+2
-		cl := func(i int) int {
-			if i < 0 {
-				return 0
-			}
-			if i > len(s)-1 {
-				return len(s) - 1
-			}
-			return i
-		}
-		// Catmull-Rom on the y values with a uniform x step.
-		v0, v1 := float64(s[cl(p0)]), float64(s[cl(p1)])
-		v2, v3 := float64(s[cl(p2)]), float64(s[cl(p3)])
-		yy := 0.5 * ((2 * v1) + (-v0+v2)*t + (2*v0-5*v1+4*v2-v3)*t*t + (-v0+3*v1-3*v2+v3)*t*t*t) / 1.0
-		val := yy
-		if val < 0 {
-			val = 0
-		}
-		xx := px(cl(p1)) + (px(cl(p2))-px(cl(p1)))*t
-		return xx, y + h - val/float64(peak)*h
-	}
-	for i := 0; i <= (len(s)-1)*steps; i++ {
-		fx := float64(i) / float64(steps)
-		xx, yy := at(fx)
-		pts = append(pts, u.p(xx, yy))
-	}
-	return pts
-}
 
-// curveFill shades the area under a curve with a very light tint by painting
-// thin columns from the curve down to the baseline — GDI+ has no alpha here,
-// so the "low opacity" of the mock is a colour mixed toward the card.
-func (u *natUI) curveFill(c *walk.Canvas, pts []walk.Point, baseline float64, col walk.Color, step float64) {
-	for i := 0; i+1 < len(pts); i++ {
-		x := u.ux(pts[i].X)
-		yy := u.uy(pts[i].Y)
-		if baseline <= yy {
-			continue
-		}
-		u.fillRect(c, col, u.r(x, yy, step+0.6, baseline-yy))
-	}
-}
 
 // hline is the one-pixel separator used inside cards and under tabs.
 func (u *natUI) hline(c *walk.Canvas, x, y, w float64, col walk.Color) {
@@ -362,11 +380,10 @@ func glowFall(strength, x, y, cx, cy, ew, eh float64) float64 {
 }
 
 func (u *natUI) circleStroke(c *walk.Canvas, col walk.Color, cx, cy, r float64) {
-	p := u.pen(col)
+	p := u.linePen(col)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawEllipsePixels(p, u.r(cx-r, cy-r, 2*r, 2*r))
 }
 
@@ -379,11 +396,10 @@ func (u *natUI) ring(c *walk.Canvas, col, inner walk.Color, cx, cy, r, width flo
 }
 
 func (u *natUI) line(c *walk.Canvas, col walk.Color, x1, y1, x2, y2 float64) {
-	p := u.pen(col)
+	p := u.linePen(col)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawLinePixels(p, u.p(x1, y1), u.p(x2, y2))
 }
 
@@ -412,56 +428,8 @@ func mix(a, b walk.Color, t float64) walk.Color {
 // point list as a closed polyline.
 // ---------------------------------------------------------------------------
 
-// hexDesign samples a pointy-top hexagon with rounded corners in design units.
-// cut is how far each corner is trimmed along its two edges.
-func hexDesign(cx, cy, R, cut float64) [][2]float64 {
-	var vert [6][2]float64
-	for i := range vert {
-		a := (-90 + float64(i)*60) * math.Pi / 180
-		vert[i] = [2]float64{cx + R*math.Cos(a), cy + R*math.Sin(a)}
-	}
-	toward := func(a, b [2]float64) [2]float64 {
-		dx, dy := b[0]-a[0], b[1]-a[1]
-		L := math.Hypot(dx, dy)
-		return [2]float64{a[0] + dx/L*cut, a[1] + dy/L*cut}
-	}
-	const cornerSteps = 6
-	pts := make([][2]float64, 0, 6*(cornerSteps+1))
-	for i := 0; i < 6; i++ {
-		v := vert[i]
-		a := toward(v, vert[(i+5)%6])
-		b := toward(v, vert[(i+1)%6])
-		for s := 0; s <= cornerSteps; s++ {
-			t := float64(s) / cornerSteps
-			u1 := 1 - t
-			pts = append(pts, [2]float64{
-				u1*u1*a[0] + 2*u1*t*v[0] + t*t*b[0],
-				u1*u1*a[1] + 2*u1*t*v[1] + t*t*b[1],
-			})
-		}
-	}
-	return pts
-}
 
-// hexVerts are the six sharp vertices, for the node dots on the outer ring.
-func hexVerts(cx, cy, R float64) [][2]float64 {
-	pts := make([][2]float64, 6)
-	for i := range pts {
-		a := (-90 + float64(i)*60) * math.Pi / 180
-		pts[i] = [2]float64{cx + R*math.Cos(a), cy + R*math.Sin(a)}
-	}
-	return pts
-}
 
-// hexPoints is hexDesign in device pixels, ready for polyline strokes.
-func (u *natUI) hexPoints(cx, cy, R, cut float64) []walk.Point {
-	d := hexDesign(cx, cy, R, cut)
-	pts := make([]walk.Point, len(d))
-	for i, p := range d {
-		pts[i] = u.p(p[0], p[1])
-	}
-	return pts
-}
 
 // hexSpan intersects a horizontal scan line with the sampled polygon.
 func hexSpan(pts [][2]float64, y float64) (float64, float64, bool) {
@@ -484,63 +452,9 @@ func hexSpan(pts [][2]float64, y float64) (float64, float64, bool) {
 	return xl, xr, true
 }
 
-// hexStroke outlines the sampled hexagon with a weighted closed polyline.
-func (u *natUI) hexStroke(c *walk.Canvas, col walk.Color, pts []walk.Point, width float64) {
-	closed := make([]walk.Point, len(pts)+1)
-	copy(closed, pts)
-	closed[len(pts)] = pts[0]
-	u.polylineW(c, col, closed, width)
-}
 
-// hexFillGrad fills the hexagon with a top-to-bottom blend, one exact-width row
-// at a time so the rounded corners stay clean without a clip path.
-func (u *natUI) hexFillGrad(c *walk.Canvas, pts [][2]float64, from, to walk.Color, cy, R float64) {
-	step := math.Max(1.0, R/48)
-	for y := cy - R; y < cy+R; y += step {
-		xl, xr, ok := hexSpan(pts, y+step/2)
-		if !ok {
-			continue
-		}
-		t := (y + step/2 - (cy - R)) / (2 * R)
-		u.fillRect(c, mix(from, to, t), u.r(xl, y, xr-xl, step+0.4))
-	}
-}
 
-// hexScan paints the connecting scan band: a horizontal light stripe sweeping
-// down the hexagon, each row blended over the local gradient colour.
-func (u *natUI) hexScan(c *walk.Canvas, pts [][2]float64, from, to walk.Color, cy, R, bandY, bandH float64) {
-	const step = 1.5
-	for y := bandY; y < bandY+bandH; y += step {
-		xl, xr, ok := hexSpan(pts, y+step/2)
-		if !ok {
-			continue
-		}
-		t := (y - bandY) / bandH
-		a := 0.34 * (1 - math.Abs(2*t-1))
-		row := (y + step/2 - (cy - R)) / (2 * R)
-		u.fillRect(c, mix(mix(from, to, row), rx(255, 255, 255), a), u.r(xl, y, xr-xl, step+0.4))
-	}
-}
 
-// hexBracket is one side handle: a cubic bow bulging away from the key, with
-// round caps faked by end dots. side is -1 (left) or +1 (right).
-func (u *natUI) hexBracket(c *walk.Canvas, col walk.Color, cx, cy, R, side, width float64) {
-	x0 := cx + side*R*1.13
-	y0, y1 := cy-R*0.28, cy+R*0.28
-	bx := x0 + side*R*0.09
-	const steps = 16
-	pts := make([]walk.Point, 0, steps+1)
-	for i := 0; i <= steps; i++ {
-		t := float64(i) / steps
-		u1 := 1 - t
-		x := u1*u1*u1*x0 + 3*u1*u1*t*bx + 3*u1*t*t*bx + t*t*t*x0
-		y := u1*u1*u1*y0 + 3*u1*u1*t*(y0+R*0.10) + 3*u1*t*t*(y1-R*0.10) + t*t*t*y1
-		pts = append(pts, u.p(x, y))
-	}
-	u.polylineW(c, col, pts, width)
-	u.circleFill(c, col, x0, y0, width/2)
-	u.circleFill(c, col, x0, y1, width/2)
-}
 
 // ---------------------------------------------------------------------------
 // Text
@@ -568,6 +482,50 @@ func (u *natUI) textC(c *walk.Canvas, s string, f *walk.Font, col walk.Color, r 
 // txt draws a single left-aligned line at (x, y) with the given height.
 func (u *natUI) txt(c *walk.Canvas, x, y, w, h float64, s string, f *walk.Font, col walk.Color) {
 	u.textL(c, s, f, col, u.r(x, y, w, h))
+}
+
+// ---------------------------------------------------------------------------
+// Rounded clip
+//
+// GDI has no "clip to this rounded rect" call, so the map body — which is a
+// blitted bitmap and therefore rectangular — would square off the bottom of a
+// card whose corners are rounded. These helpers build the region the card's
+// overflow:hidden would produce and put it on the canvas DC, then take it back.
+// ---------------------------------------------------------------------------
+
+var (
+	gdi32dll          = syscall.NewLazyDLL("gdi32.dll")
+	procCreateRoundRg = gdi32dll.NewProc("CreateRoundRectRgn")
+	procSelectClipRgn = gdi32dll.NewProc("SelectClipRgn")
+)
+
+// clipRoundedCard restricts drawing on c to the card's rounded outline
+// intersected with body (a design-space rectangle). It returns a function that
+// restores the previous clip; callers must call it before drawing anything else.
+func (u *natUI) clipRoundedCard(c *walk.Canvas, cardX, cardY, cardW, cardH, bodyX, bodyY, bodyW, bodyH float64) func() {
+	if c == nil {
+		return func() {}
+	}
+	r := u.s(cardRadius)
+	cr, _, _ := procCreateRoundRg.Call(uintptr(u.sx(cardX)), uintptr(u.sy(cardY)),
+		uintptr(u.sx(cardX+cardW)+1), uintptr(u.sy(cardY+cardH)+1),
+		uintptr(2*r), uintptr(2*r))
+	if cr == 0 {
+		return func() {}
+	}
+	body := win.CreateRectRgn(int32(u.sx(bodyX)), int32(u.sy(bodyY)),
+		int32(u.sx(bodyX+bodyW)), int32(u.sy(bodyY+bodyH)))
+	if body == 0 {
+		win.DeleteObject(win.HGDIOBJ(cr))
+		return func() {}
+	}
+	win.CombineRgn(win.HRGN(cr), win.HRGN(cr), body, win.RGN_AND)
+	win.DeleteObject(win.HGDIOBJ(body))
+	procSelectClipRgn.Call(uintptr(c.HDC()), cr)
+	return func() {
+		procSelectClipRgn.Call(uintptr(c.HDC()), 0)
+		win.DeleteObject(win.HGDIOBJ(cr))
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -732,27 +690,85 @@ func (u *natUI) icon(c *walk.Canvas, kind string, x, y, size float64, col walk.C
 		u.strokeRound(c, col, u.r(x+s*0.25, y+s*0.26, s*0.50, s*0.64), 2)
 		u.line(c, col, x+s*0.43, y+s*0.40, x+s*0.43, y+s*0.78)
 		u.line(c, col, x+s*0.57, y+s*0.40, x+s*0.57, y+s*0.78)
+	case "add":
+		// A plus: the add button's whole meaning.
+		u.thickLine(c, col, x+s*0.5, y+s*0.18, x+s*0.5, y+s*0.82, 2.0)
+		u.thickLine(c, col, x+s*0.18, y+s*0.5, x+s*0.82, y+s*0.5, 2.0)
+	case "download":
+		// Tray + arrow: "write this to a file".
+		u.thickLine(c, col, x+s*0.5, y+s*0.12, x+s*0.5, y+s*0.62, 1.7)
+		u.thickLine(c, col, x+s*0.28, y+s*0.42, x+s*0.5, y+s*0.64, 1.7)
+		u.thickLine(c, col, x+s*0.72, y+s*0.42, x+s*0.5, y+s*0.64, 1.7)
+		u.thickLine(c, col, x+s*0.16, y+s*0.86, x+s*0.84, y+s*0.86, 1.7)
+	case "external":
+		// open_in_new: a box with the arrow leaving through its top-right.
+		u.thickLine(c, col, x+s*0.56, y+s*0.14, x+s*0.86, y+s*0.14, 1.6)
+		u.thickLine(c, col, x+s*0.86, y+s*0.14, x+s*0.86, y+s*0.44, 1.6)
+		u.thickLine(c, col, x+s*0.86, y+s*0.14, x+s*0.44, y+s*0.56, 1.6)
+		u.thickLine(c, col, x+s*0.30, y+s*0.20, x+s*0.14, y+s*0.20, 1.6)
+		u.thickLine(c, col, x+s*0.14, y+s*0.20, x+s*0.14, y+s*0.86, 1.6)
+		u.thickLine(c, col, x+s*0.14, y+s*0.86, x+s*0.80, y+s*0.86, 1.6)
+		u.thickLine(c, col, x+s*0.80, y+s*0.86, x+s*0.80, y+s*0.68, 1.6)
+	case "code":
+		// </> : two chevrons around a slash.
+		u.thickLine(c, col, x+s*0.34, y+s*0.28, x+s*0.14, y+s*0.5, 1.7)
+		u.thickLine(c, col, x+s*0.14, y+s*0.5, x+s*0.34, y+s*0.72, 1.7)
+		u.thickLine(c, col, x+s*0.66, y+s*0.28, x+s*0.86, y+s*0.5, 1.7)
+		u.thickLine(c, col, x+s*0.86, y+s*0.5, x+s*0.66, y+s*0.72, 1.7)
+		u.thickLine(c, col, x+s*0.58, y+s*0.20, x+s*0.42, y+s*0.80, 1.5)
+	case "chip":
+		// A CPU die: a square with pins on all four sides.
+		u.strokeRound(c, col, u.r(x+s*0.26, y+s*0.26, s*0.48, s*0.48), 2)
+		u.fillRound(c, col, u.r(x+s*0.42, y+s*0.42, s*0.16, s*0.16), 1)
+		for i := 0; i < 3; i++ {
+			off := s * (0.30 + float64(i)*0.20)
+			u.thickLine(c, col, off, y+s*0.10, off, y+s*0.24, 1.4)
+			u.thickLine(c, col, off, y+s*0.76, off, y+s*0.90, 1.4)
+			u.thickLine(c, col, x+s*0.10, off, x+s*0.24, off, 1.4)
+			u.thickLine(c, col, x+s*0.76, off, x+s*0.90, off, 1.4)
+		}
+	case "send":
+		// A paper plane: the two wings and the tail fold.
+		u.thickLine(c, col, x+s*0.12, y+s*0.50, x+s*0.90, y+s*0.14, 1.6)
+		u.thickLine(c, col, x+s*0.90, y+s*0.14, x+s*0.62, y+s*0.88, 1.6)
+		u.thickLine(c, col, x+s*0.62, y+s*0.88, x+s*0.48, y+s*0.56, 1.6)
+		u.thickLine(c, col, x+s*0.48, y+s*0.56, x+s*0.12, y+s*0.50, 1.6)
+	case "sync":
+		// Two arrows chasing each other: "check again".
+		u.arcW(c, col, x+s*0.5, y+s*0.5, s*0.34, 1.7, -80, 150)
+		u.thickLine(c, col, x+s*0.72, y+s*0.10, x+s*0.86, y+s*0.26, 1.7)
+		u.thickLine(c, col, x+s*0.86, y+s*0.26, x+s*0.66, y+s*0.30, 1.7)
+		u.arcW(c, col, x+s*0.5, y+s*0.5, s*0.34, 1.7, 100, 330)
+		u.thickLine(c, col, x+s*0.28, y+s*0.90, x+s*0.14, y+s*0.74, 1.7)
+		u.thickLine(c, col, x+s*0.14, y+s*0.74, x+s*0.34, y+s*0.70, 1.7)
+	case "layers":
+		// Three stacked plates, the protocol pill's mark.
+		for i := 0; i < 3; i++ {
+			yy := y + s*(0.20+float64(i)*0.24)
+			u.thickLine(c, col, x+s*0.5, yy, x+s*0.90, yy+s*0.14, 1.5)
+			u.thickLine(c, col, x+s*0.90, yy+s*0.14, x+s*0.5, yy+s*0.28, 1.5)
+			u.thickLine(c, col, x+s*0.5, yy+s*0.28, x+s*0.10, yy+s*0.14, 1.5)
+			u.thickLine(c, col, x+s*0.10, yy+s*0.14, x+s*0.5, yy, 1.5)
+		}
 	}
 }
 
 // thickLine is the straight line with a weighted stroke: the small icons read
 // at 14px only when they are not a single hairline.
 func (u *natUI) thickLine(c *walk.Canvas, col walk.Color, x1, y1, x2, y2, w float64) {
-	p := u.penW(col, w)
+	p := u.linePenW(col, w)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawLinePixels(p, u.p(x1, y1), u.p(x2, y2))
 }
 
 // thickRound is strokeRound with a weighted pen.
 func (u *natUI) thickRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, rad, w float64) {
-	p := u.penW(col, w)
+	p := u.linePenW(col, w)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawRoundedRectanglePixels(p, r, walk.Size{Width: u.s(rad), Height: u.s(rad)})
 }
 

@@ -470,10 +470,17 @@ func scanCacheKey(proto string, ipv6 bool) string {
 // the plain cache (and a plain connect then dial endpoints it never measured
 // the way it uses them).
 func scanKeyFor(opts options) string {
-	if opts.through != "" {
+	if opts.through == "" {
+		return opts.proto
+	}
+	if opts.innerProto == protoMASQUE && (opts.outerProto == "" || opts.outerProto == protoMASQUE) {
+		return protoMASQUEMASQUE
+	}
+	if (opts.innerProto == "" || opts.innerProto == protoWG || opts.innerProto == protoAWG) &&
+		(opts.outerProto == "" || opts.outerProto == protoWG || opts.outerProto == protoAWG) {
 		return protoWWarp
 	}
-	return opts.proto
+	return "chain-" + opts.outerProto + "-" + opts.innerProto
 }
 
 // runCachedScan returns endpoints from a fresh cache, or scans and caches them.
@@ -488,24 +495,23 @@ func runCachedScan(ctx context.Context, opts options) ([]cachedEndpoint, protoRu
 	}
 	key := scanCacheKey(scanKeyFor(opts), scanFamilyV6())
 	if !opts.scanNow {
+		expectedProto := scanKeyFor(opts)
 		if raw, ok := store.Get(key); ok {
 			var cs cachedScan
-			if json.Unmarshal(raw, &cs) == nil {
+			if json.Unmarshal(raw, &cs) == nil && cs.Proto == expectedProto {
 				if opts.through != "" {
 					stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
 						protoLabel(opts.proto), len(cs.Results), cs.At.Format("01-02 15:04")))
 					return cs.Results, mustParseProto(opts.innerProto), nil
 				}
-				if cs.Proto == opts.proto {
-					stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
-						protoLabel(opts.proto), len(cs.Results), cs.At.Format("01-02 15:04")))
-					run := mustParseProto(opts.proto)
-					ranked, changed := rankEndpointsBySpeed(ctx, opts, run, cs.Results)
-					if changed {
-						writeSpeedCache(opts, ranked)
-					}
-					return ranked, run, nil
+				stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
+					protoLabel(opts.proto), len(cs.Results), cs.At.Format("01-02 15:04")))
+				run := mustParseProto(opts.proto)
+				ranked, changed := rankEndpointsBySpeed(ctx, opts, run, cs.Results)
+				if changed {
+					writeSpeedCache(opts, ranked)
 				}
+				return ranked, run, nil
 			}
 		}
 	}
@@ -619,6 +625,9 @@ func rankEndpointsBySpeed(ctx context.Context, opts options, run protoRun, resul
 	var idx []int
 	for i := range results {
 		if results[i].Working && results[i].Endpoint != "" && results[i].Speed <= 0 {
+			if run.isMASQUE() && len(idx) >= 2 && results[idx[1]].EpPingMS > 0 && results[idx[1]].EpPingMS < 350 && results[i].EpPingMS > 450 {
+				continue
+			}
 			idx = append(idx, i)
 			if len(idx) >= probeCap {
 				break
@@ -634,30 +643,65 @@ func rankEndpointsBySpeed(ctx context.Context, opts options, run protoRun, resul
 	if err := ensureAccount(ctx, opts); err != nil {
 		return results, false
 	}
-	tn, err := newTunnel(run)
-	if err != nil {
-		return results, false
-	}
-	defer closeAfterDrain(tn)
 	timeout := time.Duration(opts.timeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	measured := false
-	for _, i := range idx {
-		if ctx.Err() != nil {
+	workers := len(idx)
+	maxWorkers := 4
+	if run.isMASQUE() && !run.isH2() {
+		maxWorkers = masqueRankProbeCount
+	}
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
+	jobs := make(chan int)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		measured bool
+	)
+	for w := 0; w < workers; w++ {
+		tn, err := newTunnel(run)
+		if err != nil {
+			if w == 0 {
+				return results, false
+			}
 			break
 		}
-		ce := results[i]
-		if !tn.handshake(ctx, ce.Endpoint, timeout) {
-			continue
-		}
-		if mbps, ok := tn.stack().speedTestMulti(ctx, rankStreams); ok {
-			results[i].Speed = mbps
-			measured = true
-			stageMsg(fmt.Sprintf("[%s] 端点 %s 稳态吞吐 %.1f Mbps", protoLabel(opts.proto), ce.Endpoint, mbps))
-		}
+		wg.Add(1)
+		go func(tn tunnel) {
+			defer wg.Done()
+			defer closeAfterDrain(tn)
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				ce := results[i]
+				if !tn.handshake(ctx, ce.Endpoint, timeout) {
+					continue
+				}
+				if mbps, ok := tn.stack().speedTestMulti(ctx, rankStreams); ok {
+					mu.Lock()
+					results[i].Speed = mbps
+					measured = true
+					mu.Unlock()
+					stageMsg(fmt.Sprintf("[%s] 端点 %s 稳态吞吐 %.1f Mbps", protoLabel(opts.proto), ce.Endpoint, mbps))
+				}
+			}
+		}(tn)
 	}
+	go func() {
+		defer close(jobs)
+		for _, i := range idx {
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- i:
+			}
+		}
+	}()
+	wg.Wait()
 	sortCachedByRank(results)
 	return results, measured
 }
@@ -779,10 +823,7 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		proxyBody = renderProxiesYAML(proxies)
 		egressName = mihomoPsiphonName
 		if endpoint != "" {
-			baseName = mihomoName(run)
-			if outer != nil {
-				baseName += mihomoChainSuffix
-			}
+			baseName = mihomoInnerName(run, outer)
 		}
 	default:
 		endpoint := ce.Endpoint
@@ -794,10 +835,7 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 			return nil, err
 		}
 		proxyBody = strings.TrimPrefix(string(proxYAML), "proxies:\n")
-		egressName = mihomoName(run)
-		if outer != nil {
-			egressName += mihomoChainSuffix
-		}
+		egressName = mihomoInnerName(run, outer)
 	}
 
 	var b strings.Builder
@@ -939,7 +977,7 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		// A plaintext resolver cannot be reached through a TCP-only exit, and plain
 		// IPv6 UDP DNS inside v6-only WARP frequently fails/drops AAAA answers.
 		// Left alone, mihomo either falls back to DIRECT or fails domain resolution.
-		if dnsLeakProtected(opts) && !split && (!egressCarriesUDP(opts) || opts.ipFamily() == famV6) {
+		if dnsLeakProtected(opts) && !split && (!egressCarriesUDP(opts) || opts.ipFamily() == famV6 || (opts.dns == "" && (opts.proto == protoMASQUE || opts.proto == protoMASQUEH2))) {
 			if intl := foreignDoHList(opts, egress); len(intl) > 0 {
 				defaultList = intl
 			}
@@ -1025,12 +1063,17 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		if tunMTU <= 0 {
 			tunMTU = tunnelMTU
 		}
-		// gvisor is the shipped default. A high-BDP link can be limited by the
-		// userspace TCP stack; WARP_TUN_STACK=mixed (system TCP + gvisor UDP)
-		// or =system lets a user A/B without rebuilding.
-		tunStack := "gvisor"
-		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "system" || v == "mixed" {
+		// mixed uses Windows kernel TCP + gVisor UDP so local TUN throughput
+		// is not capped by userspace TCP buffering/windowing.
+		tunStack := "mixed"
+		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "gvisor" || v == "system" || v == "mixed" {
 			tunStack = v
+		}
+		if opts.androidTunFD > 0 && os.Getenv("WARP_TUN_STACK") == "" {
+			// Android keeps gvisor: it is what Sky was verified with on device,
+			// and the system stack needs a kernel listener on the VpnService
+			// address that an exec'd core cannot rely on.
+			tunStack = "gvisor"
 		}
 		if opts.androidTunFD > 0 {
 			// Android: the VpnService owns the interface and its routes; the core
@@ -1884,7 +1927,7 @@ func probeOneSource(client *http.Client, u string, timeout time.Duration) probeS
 		return probeSourceResult{code: resp.StatusCode}
 	}
 	m := parseMeta(raw)
-	if m.colo != "" {
+	if m.colo != "" || m.loc != "" {
 		out.Country, out.Colo, out.NodeCity = m.loc, m.colo, m.coloCity
 	}
 	if m.ip != "" {
@@ -1895,11 +1938,24 @@ func probeOneSource(client *http.Client, u string, timeout time.Duration) probeS
 			out.ExitIP = ip
 		}
 	}
+	if out.Country == "" {
+		if loc := traceField(raw, "loc"); len(loc) == 2 {
+			out.Country = strings.ToUpper(loc)
+		}
+	}
+	if out.Colo == "" {
+		if colo := traceField(raw, "colo"); colo != "" {
+			out.Colo = colo
+		}
+	}
 	if out.ExitIP == "" {
 		// ipify answers with the bare address as the whole body.
 		if ip := strings.TrimSpace(raw); net.ParseIP(ip) != nil {
 			out.ExitIP = ip
 		}
+	}
+	if out.ExitIP != "" && out.Country == "" {
+		out.Country = lookupCountryMMDB(out.ExitIP)
 	}
 	return probeSourceResult{state: out, code: resp.StatusCode, reachable: true}
 }
@@ -1952,35 +2008,50 @@ func fetchExitProbe(mixedPort int, sourceTimeout, budget time.Duration) (clientS
 		proven   bool
 		lastErr  error
 		lastCode int
+		geoGrace <-chan time.Time
 	)
-	// Collect every answer. Return early only on a 2xx that also identified the
-	// exit, because that is the one result the UI can show in full.
-	for range dataPlaneSources {
-		r := <-results
-		if r.reachable {
-			if !proven {
-				proven = true
-				out = r.state
+	pending := len(dataPlaneSources)
+collect:
+	for pending > 0 {
+		select {
+		case r := <-results:
+			pending--
+			if r.reachable {
+				if !proven {
+					proven = true
+					out = r.state
+				}
+				if r.state.ExitIP != "" {
+					if r.state.Country != "" {
+						out = r.state
+						return out, nil
+					}
+					if out.ExitIP == "" {
+						out = r.state
+					}
+					if pending > 0 && geoGrace == nil {
+						geoGrace = time.After(350 * time.Millisecond)
+					}
+				}
+				continue
 			}
-			if r.state.ExitIP != "" {
-				// Prefer an answer that carries the exit address; it also
-				// carries colo/country when it came from Cloudflare's meta.
-				out = r.state
-				return out, nil
+			if r.err != nil {
+				if lastErr == nil {
+					lastErr = r.err
+				}
+				continue
 			}
-			continue
-		}
-		if r.err != nil {
-			if lastErr == nil {
-				lastErr = r.err
+			if lastCode == 0 {
+				lastCode = r.code
 			}
-			continue
-		}
-		if lastCode == 0 {
-			lastCode = r.code
+		case <-geoGrace:
+			break collect
 		}
 	}
 	if proven {
+		if out.ExitIP != "" && out.Country == "" {
+			out.Country = lookupCountryMMDB(out.ExitIP)
+		}
 		// The tunnel forwards bytes but no source identified the exit. That is
 		// still a live tunnel: reporting it dead is what tears sessions down.
 		return out, nil
@@ -2561,7 +2632,41 @@ func betterEndpoint(a, b cachedEndpoint) bool {
 	if a.Loss != b.Loss {
 		return a.Loss < b.Loss
 	}
+	// Within the same Anycast IP and close RTT band, prefer standard HTTPS/QUIC
+	// port 443 (then 4443) over alternate UDP ports that ISPs often shape.
+	if sameEndpointHost(a.Endpoint, b.Endpoint) {
+		diff := al - bl
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= 35 {
+			if pa, pb := masquePortPriority(a.Endpoint), masquePortPriority(b.Endpoint); pa != pb {
+				return pa < pb
+			}
+		}
+	}
 	return al < bl
+}
+
+func sameEndpointHost(a, b string) bool {
+	ha, _, ea := net.SplitHostPort(a)
+	hb, _, eb := net.SplitHostPort(b)
+	return ea == nil && eb == nil && ha != "" && ha == hb
+}
+
+func masquePortPriority(ep string) int {
+	_, p, err := net.SplitHostPort(ep)
+	if err != nil {
+		return 2
+	}
+	switch p {
+	case "443":
+		return 0
+	case "4443":
+		return 1
+	default:
+		return 2
+	}
 }
 
 // sessionProtocolLabel is the user-facing name of the base protocol stored in

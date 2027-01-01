@@ -5,9 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
+
+var saveSettingsMu sync.Mutex
 
 // Pages of the shell. The window opens on the page the user left, so these
 // values are persisted and must stay stable across releases.
@@ -68,11 +71,36 @@ const (
 // restart, a crash, or a reconnect. Everything a settings page can change lives
 // here, so the file is also the single place to look when asking "what is this
 // install configured to do".
+// UI type scales. The mock's sizes are the medium rung; the other two multiply
+// the whole ramp so one row in 设置 resizes every label at once.
+const (
+	fontSmall  = "small"
+	fontMedium = "medium"
+	fontLarge  = "large"
+)
+
+// fontScaleFactor is the multiplier applied to the mock's pixel sizes.
+func fontScaleFactor(name string) float64 {
+	switch name {
+	case fontSmall:
+		return 0.88
+	case fontLarge:
+		return 1.12
+	default:
+		return 1.0
+	}
+}
+
 type clientSettings struct {
 	// Appearance. Applied live — switching theme or language repaints the
 	// window, it does not restart it.
 	Theme string `json:"theme"`
 	Lang  string `json:"lang"`
+	// FontScale is the UI type scale: "small", "medium" (default) or "large".
+	// The mock's sizes are the medium rung; the other two multiply the whole
+	// ramp, so a user who finds the text large can shrink every label at once
+	// instead of asking for a rebuild.
+	FontScale string `json:"font_scale"`
 
 	// Session choices, remembered so a restart starts where you left off.
 	Proto      string `json:"proto"`
@@ -172,6 +200,11 @@ type clientSettings struct {
 	// Behaviour.
 	AutoConnect bool `json:"auto_connect"`
 	AutoStart   bool `json:"auto_start"`
+	// CloseToTray keeps the window's X button from ending the session. It
+	// defaults to TRUE (see defaultSettings): a VPN client that drops the tunnel
+	// because someone tidied their taskbar is a bug, not a preference. The
+	// switch exists because "really quit" is a legitimate thing to want.
+	CloseToTray bool `json:"close_to_tray"`
 
 	// ControlCode is this install's remote-control identity: derived from the
 	// machine on Windows, shown on the About page, and checked against the
@@ -196,18 +229,18 @@ const settingsName = "settings.json"
 
 func defaultSettings() clientSettings {
 	return clientSettings{
-		Theme:        themeLight,
-		Lang:         langZH,
-		Proto:        protoAWG,
-		OuterProto:   protoWG,
-		InnerProto:   protoWG,
-		AutoRepair:   true,
-		MixedPort:    core.DefaultMixedPort,
-		APIPort:      core.DefaultAPIPort,
-		CaptureMode:  captureProxy,
-		IPFamily:     famV4,
-		TimeoutSec:   2,
-		DNSLeak:      true,
+		Theme:       themeLight,
+		Lang:        langZH,
+		Proto:       protoAWG,
+		OuterProto:  protoWG,
+		InnerProto:  protoWG,
+		AutoRepair:  true,
+		MixedPort:   core.DefaultMixedPort,
+		APIPort:     core.DefaultAPIPort,
+		CaptureMode: captureProxy,
+		IPFamily:    famV4,
+		TimeoutSec:  2,
+		DNSLeak:     true,
 		// Global by default. The shipped rule set is the one that sends every
 		// domain through the exit; 自定义 was the default before and it silently
 		// ran on whatever the rule editor happened to contain, which on a fresh
@@ -215,6 +248,7 @@ func defaultSettings() clientSettings {
 		// because nothing is being proxied.
 		ProxyMode:    modeGlobal,
 		EndpointRank: rankSpeed,
+		CloseToTray:  true,
 	}
 }
 
@@ -291,6 +325,8 @@ func loadSettings() clientSettings {
 }
 
 func saveSettings(s clientSettings) error {
+	saveSettingsMu.Lock()
+	defer saveSettingsMu.Unlock()
 	p, err := settingsPath()
 	if err != nil {
 		return err
@@ -362,6 +398,11 @@ func (s *clientSettings) normalize() {
 	case langZH, langEN:
 	default:
 		s.Lang = langZH
+	}
+	switch s.FontScale {
+	case fontSmall, fontMedium, fontLarge:
+	default:
+		s.FontScale = fontMedium
 	}
 	if s.Proto == "" {
 		s.Proto = protoAWG
@@ -461,10 +502,10 @@ func (s *clientSettings) normalize() {
 	if s.APIPort == s.MixedPort {
 		s.APIPort = s.MixedPort + 1
 	}
-	// Performance tuning: clamp to the known spellings so a hand-edited file
-	// cannot render a transport the core rejects. Empty keeps the defaults.
+	// Performance tuning: keep internal IPStack aligned to the shipped default
+	// unless overridden via WARP_IP_STACK at connect time.
 	s.EndpointRank = normalizeRank(s.EndpointRank)
-	s.IPStack = normalizeStack(s.IPStack)
+	s.IPStack = defaultIPStack
 	s.Congestion = normalizeCC(s.Congestion)
 	// The egress region is an ISO alpha-2 hint or empty for automatic.
 	s.PsiphonRegion = strings.ToUpper(strings.TrimSpace(s.PsiphonRegion))

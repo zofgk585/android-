@@ -1186,7 +1186,7 @@ func skyVPNGateTest(ctx context.Context, args []string) int {
 			continue
 		}
 		byID[n.id()] = n
-		pn = append(pn, ProbeNode{ID: n.id(), Region: n.CountryShort, Server: n.IP, Port: n.Port, Proto: n.Proto})
+		pn = append(pn, ProbeNode{ID: n.id(), Region: n.CountryShort, Server: n.IP, Port: n.Port, Proto: n.Proto, Profile: n.Profile})
 	}
 	if len(pn) == 0 {
 		return skyFail(errors.New("没有可测的中继，请先刷新列表"))
@@ -1214,10 +1214,58 @@ func skyVPNGateTest(ctx context.Context, args []string) int {
 		}
 		return probeCarrierExitConfig(o, ce, run, prof, cfg.MixedPort, cfg.APIPort)
 	}
+	// Batch mode (upstream 1.1.80): one core carries every relay through the
+	// same front, instead of one core per relay. Much lighter on a phone.
+	// Falls back to the per-relay path when the front cannot be rendered.
+	if os.Getenv("SKY_PROBE_SINGLE") == "" {
+		var frontYAML, frontName string
+		if subNode != nil {
+			var fb strings.Builder
+			writeProxySpecs(&fb, []ProxySpec{*subNode})
+			frontYAML, frontName = fb.String(), subNode.Name
+		} else if ce.Endpoint != "" {
+			if base, err := mihomoProxy(o, "WARP", ce.Endpoint, run, o.mtu, nil); err == nil {
+				var wb strings.Builder
+				writeYAML(&wb, base, "  ", "- ")
+				frontYAML, frontName = wb.String(), "WARP"
+			}
+		}
+		if frontYAML != "" {
+			cfg.BuildBatchYAML = func(batch []ProbeNode, mixedPort, apiPort int) ([]byte, string, map[string]int, error) {
+				raw, nameMap, err := buildOpenVPNBatchYAML(frontYAML, frontName, batch, mixedPort, apiPort)
+				return raw, frontName, nameMap, err
+			}
+		}
+	}
 	cfg.Progress = func(done, total int, cur string) {
 		skyEmit("progress", map[string]any{"done": done, "total": total, "current": cur})
 	}
 	out := RunOpenVPNProbe(ctx, cfg, pn)
+	if cfg.BuildBatchYAML != nil && ctx.Err() == nil {
+		// VPN Gate relays often refuse a first handshake and accept the next;
+		// the batch pass is one shot, so retry its failures one core each.
+		var again []ProbeNode
+		pos := map[string]int{}
+		for i, r := range out {
+			if r.Err != nil || r.HandshakeMS <= 0 {
+				pos[r.NodeID] = i
+			}
+		}
+		for _, n := range pn {
+			if _, ok := pos[n.ID]; ok {
+				again = append(again, n)
+			}
+		}
+		if len(again) > 0 {
+			skyLog(fmt.Sprintf("批量测试 %d 个可用，重试其余 %d 个…", len(out)-len(again), len(again)))
+			cfg.BuildBatchYAML = nil
+			for _, r := range RunOpenVPNProbe(ctx, cfg, again) {
+				if i, ok := pos[r.NodeID]; ok && r.Err == nil && r.HandshakeMS > 0 {
+					out[i] = r
+				}
+			}
+		}
+	}
 	_ = os.RemoveAll(cfg.WorkDir)
 	rows := make([]map[string]any, 0, len(out))
 	ok := 0
@@ -1512,7 +1560,7 @@ func skyDelayAll(ctx context.Context, api int, list []ProxySpec, testURL string,
 			defer func() { <-sem }()
 			ms := int64(-1)
 			for try := 0; try < 2 && ms < 0; try++ {
-				if v, err := skycore.ProxyDelayTimeout(api, name, testURL, timeout); err == nil && v > 0 {
+				if v, err := skycore.ProxyDelayDur(api, name, testURL, timeout); err == nil && v > 0 {
 					ms = v
 				}
 			}

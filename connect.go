@@ -460,6 +460,15 @@ func runConnectInner(ctx context.Context, opts options) error {
 				cands = append(cands, ce)
 			}
 		}
+		if fastest, ok := pickFastestWorking(cands); ok && len(cands) > 1 && cands[0].Endpoint != fastest.Endpoint {
+			reordered := []cachedEndpoint{fastest}
+			for _, ce := range cands {
+				if ce.Endpoint != fastest.Endpoint {
+					reordered = append(reordered, ce)
+				}
+			}
+			cands = reordered
+		}
 		if len(cands) > connectMaxAttempts {
 			cands = cands[:connectMaxAttempts]
 		}
@@ -473,6 +482,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 			if !opts.scanNow {
 				stageMsg(fmt.Sprintf("[%s] 缓存中无可用端点，重新扫描…", label))
 				opts.scanNow = true
+				opts.proto = userProto
 				return runConnectCmd(ctx, opts)
 			}
 			return fmt.Errorf("no working endpoint found")
@@ -620,6 +630,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 	if opts.pick == "" && !opts.scanNow {
 		stageMsg(fmt.Sprintf("[%s] 缓存端点全部失活，重新扫描端点，约 1-2 分钟…", label))
 		opts.scanNow = true
+		opts.proto = userProto
 		// A chain pins its outer endpoint once, so when every inner candidate
 		// died the outer itself is the suspect. Drop an auto-picked outer so
 		// the retry rescans and re-picks it; a -through the user asked for
@@ -711,6 +722,15 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 			if ce.Working && ce.Endpoint != "" {
 				cands = append(cands, ce)
 			}
+		}
+		if fastest, ok := pickFastestWorking(cands); ok && len(cands) > 1 && cands[0].Endpoint != fastest.Endpoint {
+			reordered := []cachedEndpoint{fastest}
+			for _, ce := range cands {
+				if ce.Endpoint != fastest.Endpoint {
+					reordered = append(reordered, ce)
+				}
+			}
+			cands = reordered
 		}
 		if len(cands) > connectMaxAttempts {
 			cands = cands[:connectMaxAttempts]
@@ -897,6 +917,15 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			if ce.Working && ce.Endpoint != "" {
 				cands = append(cands, ce)
 			}
+		}
+		if fastest, ok := pickFastestWorking(cands); ok && len(cands) > 1 && cands[0].Endpoint != fastest.Endpoint {
+			reordered := []cachedEndpoint{fastest}
+			for _, ce := range cands {
+				if ce.Endpoint != fastest.Endpoint {
+					reordered = append(reordered, ce)
+				}
+			}
+			cands = reordered
 		}
 		if len(cands) > connectMaxAttempts {
 			cands = cands[:connectMaxAttempts]
@@ -1959,6 +1988,13 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	state.ExitIPv6 = probe.ExitIPv6
 	if probe.Country != "" {
 		state.Country = probe.Country
+	} else if probe.ExitIP != "" && !opts.openvpnMode {
+		if cc := lookupCountryMMDB(probe.ExitIP); cc != "" {
+			state.Country = cc
+		}
+	}
+	if state.Country == "" && opts.psiphonMode && opts.psiphonRegion != "" {
+		state.Country = opts.psiphonRegion
 	}
 	if probe.Colo != "" {
 		state.Colo = probe.Colo

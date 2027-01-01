@@ -31,3 +31,18 @@ func KillStaleCores(exe string) int { return 0 }
 // KillStalePortableCores is Windows-only; elsewhere no portable core outlives
 // its client.
 func KillStalePortableCores() int { return 0 }
+
+// StartHiddenNoFeedback starts a detached helper; only Windows needs the
+// hidden-window flags, elsewhere it is a plain background start.
+func StartHiddenNoFeedback(exe string, args ...string) (int, error) {
+	if exe == "" {
+		return 0, errors.New("core: empty executable path")
+	}
+	cmd := exec.Command(exe, args...)
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	pid := cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	return pid, nil
+}

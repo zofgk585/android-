@@ -7,217 +7,230 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 )
 
-// Home is the poster layout: a quiet canvas, the orbital connect key with its
-// uptime underneath, the wide node/protocol selector, a passive hint band, the
-// three circular-badge info cards (exit IP / country / latency), and the traffic
-// panel filling whatever height is left.
+// Home is the approved mock's poster layout: one hero card carrying the state
+// word, the session line and the ring key; a single 3-cell info bar (exit IP /
+// country / latency); and the node map card filling whatever height is left.
 //
-// The vertical budget is spent TOP-DOWN: the hero (disc + uptime + selector +
-// hints) and the info row take FIXED, comfortable heights, and the traffic panel
-// only ever receives the remainder. That is the whole answer to "the traffic
-// share must not crowd the connect button / exit-IP row" — those rows can never
-// be squeezed, because the share lives inside the traffic remainder and hides
-// itself (donut first, then the whole share band) when that remainder is small.
+// Everything here is derived from the live logical window (u.dw/u.dh), so the
+// page re-lays out instead of letterboxing. Business logic (connect
+// orchestration, node picking, protocol switching) is reused unchanged — only
+// the geometry and the painting live in this file.
 //
-// Every coordinate is derived from the live logical window (u.dw/u.dh) through
-// the breakpoint table, so the page re-layouts instead of letterboxing. Business
-// logic (connect orchestration, node picking, protocol switching) is reused
-// unchanged; only the painting and geometry live here.
+// Two things from the previous layout are deliberately gone:
+//
+//   - the v5 hexagonal key. The mock replaces it with a thin track + a state
+//     arc, which is also the honest answer to "how far along is this": the arc
+//     is the only progress affordance on the page and it animates only while
+//     the pipeline is actually running.
+//   - the traffic chart / rate tiles / share donut. Their numbers survive as
+//     the map card's header readout (live ↓/↑ plus the session total), which is
+//     what a user checks at a glance; the per-category split moved out of the
+//     poster view rather than being faked at a size nobody could read.
 
 // homeGeo is one frame's resolved home layout, in design units.
 type homeGeo struct {
 	cx, x, w float64 // content centre, card-box left and width
 
-	discR   float64
-	discCY  float64
-	uptimeY float64
-	uptimeH float64
-
-	ddX, ddY, ddW, ddH float64
-
-	hintY    float64
-	hintH    float64
-	showHint bool
-	wwarp    bool
+	// Hero card and its vertical stack.
+	heroY, heroH float64
+	wordY        float64 // state word
+	wordH        float64
+	uptimeY      float64 // session line under the word
+	uptimeH      float64
+	discCY       float64 // ring centre
+	discR        float64 // radius to the stroke's centre line
+	ringW        float64 // stroke width
+	ringSize     float64 // outer diameter, for the hit box
+	ddX          float64 // protocol / node pill
+	ddY          float64
+	ddW          float64
+	ddH          float64
+	retryY       float64 // failed-state retry button
+	retryH       float64
+	showRetry    bool
 
 	infoY, infoH float64
-	badge        float64
-	stackInfos   bool
 
-	trafficY, trafficH float64
+	mapY, mapH   float64
+	mapHeadH     float64
 
-	// Traffic internals.
-	pad, headH     float64
-	bodyY, bodyH   float64
-	statsW         float64
-	statsRow       bool
-	showShare      bool
-	showDonut      bool
-	shareY, shareH float64
-	compactH       bool
-	compactW       bool
+	failed bool
+	wwarp  bool
 }
 
-// homeLayout resolves the breakpoint table against the live design grid. Home
-// shares the 700-tall fit factor with the other pages, so widths read u.dw
-// (the grid the content actually lays out on); heights read dh + caption.
+// homeLayout resolves the page against the live design grid. The vertical
+// budget is spent top-down: the hero and the info bar take fixed, comfortable
+// heights and the map card only ever receives the remainder — so a short window
+// shrinks the map, never the connect key.
 func (u *natUI) homeLayout() homeGeo {
 	g := homeGeo{}
-	fullH := u.dh + capH
-	g.compactW = u.dw <= 1280
-	g.compactH = fullH <= 680
-	shortH := fullH <= 820
-	g.wwarp = u.m.proto == protoWWarp
-
 	g.x = u.contentX()
 	g.w = u.contentW()
 	g.cx = g.x + g.w/2
-	// The labelled sidebar keeps the content column wide enough for three info
-	// tiles at the supported minimum width; stacking is only a safety net.
-	g.stackInfos = g.w < 620
+	g.failed = u.m.connFail && !u.m.connected && !u.m.connecting && !u.m.working
+	g.wwarp = u.m.proto == protoWWarp
 
-	switch {
-	case g.compactH:
-		g.discR = 48
-	case shortH:
-		g.discR = 70
-	case g.compactW:
-		g.discR = 75
-	default:
-		g.discR = 86
+	const (
+		// The mock's main column, 1:1: padding 16 / 26 / 20 with a 12px gap.
+		padTop    = 16.0
+		padBottom = 20.0
+		gap       = 12.0
+	)
+	// Vertical budget. The mock's 322 / 88 are the heights at ITS window
+	// (1440x900). Applying them as absolutes to a 1014x632 window made the hero
+	// 51% of the page instead of 36% and left the map a 90px sliver — the
+	// "启动按钮占的区域太大 / 地图被压缩没了" report.
+	//
+	// So the two fixed blocks keep the mock's PROPORTION and the map keeps a
+	// guaranteed share. Clamped at both ends: never so tall that the map dies,
+	// never so short that the ring and the pill do not fit.
+	avail := u.dh - padTop - padBottom
+	g.infoH = math.Round(avail * 0.098) // 88/900
+	if g.infoH < 64 {
+		g.infoH = 64
 	}
-	switch {
-	case g.compactH:
-		g.badge, g.infoH = 34, 54
-	case shortH:
-		g.badge, g.infoH = 40, 66
-	default:
-		g.badge, g.infoH = 46, 80
+	if g.infoH > 92 {
+		g.infoH = 92
 	}
-	if g.stackInfos {
-		g.badge, g.infoH = 40, 64
+	g.heroY = padTop
+	// 36% of the body, the mock's own ratio, but always leaving the map at
+	// least 26% of the page.
+	heroShare := avail * 0.358
+	if g.failed {
+		heroShare = avail * 0.407
 	}
+	if maxHero := avail - g.infoH - 2*gap - math.Max(avail*0.26, 150); heroShare > maxHero {
+		heroShare = maxHero
+	}
+	g.heroH = math.Round(heroShare)
 
-	heroTop := 50.0
-	switch {
-	case g.compactH:
-		heroTop = 44
-	case shortH:
-		heroTop = 48
-	}
-	g.discCY = heroTop + g.discR
-	discBottom := g.discCY + g.discR
-
-	g.uptimeH = 26
-	g.uptimeY = discBottom + 8
-	if g.compactH {
-		g.uptimeY = discBottom + 6
-	}
-	upBottom := g.uptimeY + g.uptimeH
-
-	g.ddH = 44
-	switch {
-	case g.compactH:
-		g.ddH = 38
-	case shortH:
-		g.ddH = 42
-	}
-	g.ddW = 400
-	if g.stackInfos {
-		g.ddW = g.w
-	}
-	if g.ddW > g.w-24 {
-		g.ddW = g.w - 24
-	}
-	g.ddX = g.cx - g.ddW/2
-	g.ddY = upBottom + 16
-	if g.compactH {
-		g.ddY = upBottom + 10
-	}
-	ddBottom := g.ddY + g.ddH
-
-	// The hint band is passive on most layouts, but WARP-in-WARP keeps its
-	// interactive outer/inner chips here, so that band must survive even the
-	// compact heights — those chips are the only place the chain is chosen.
-	g.hintH = 26
-	g.showHint = g.wwarp || (!shortH && !g.compactH && !g.stackInfos)
-	g.hintY = ddBottom + 14
-	hintBottom := ddBottom
-	if g.showHint {
-		hintBottom = g.hintY + g.hintH
+	// Hero internals, from the mock: a 26px state word, a 14px line 7 below it,
+	// the 170px key 14 under that, then the 400x46 pill 18 under the key. The
+	// failed state adds a 46px retry button 18 below the pill.
+	//
+	// The key is whatever is LEFT after the text lines, the pill and the gaps,
+	// so the stack always fits the card exactly. Gaps tighten first (they are
+	// decoration), the key shrinks second (it is the page's primary control).
+	const wordH, subH, pillH, retryH, retryG = 26.0, 14.0, 46.0, 46.0, 18.0
+	// heroPadB is the clearance the pill keeps from the card's bottom edge. The
+	// mock puts the pill 26 above it; anything under ~14 reads as touching.
+	heroPadB := 26.0
+	gap1, gap2, gap3 := 7.0, 14.0, 18.0
+	controls := wordH + subH + pillH
+	if g.failed {
+		controls += retryG + retryH
+		g.showRetry = true
 	}
 
-	g.infoY = hintBottom + 18
-	if g.compactH {
-		g.infoY = hintBottom + 12
-	}
-	infoBottom := g.infoY + g.infoH
-	if g.stackInfos {
-		infoBottom = g.infoY + g.infoH*3 + 20
-	}
-
-	g.trafficY = infoBottom + 18
-	if g.compactH {
-		g.trafficY = infoBottom + 14
-	}
-	g.trafficH = u.dh - 14 - g.trafficY
-	if g.trafficH < 120 {
-		g.trafficH = 120
-	}
-
-	// Traffic internals: head, then the chart/stats body, then the share band.
-	g.pad = 16
-	if g.compactH {
-		g.pad = 12
-	}
-	g.headH = 30
-	const gapHB = 10.0
-	g.statsW = 264
-	if g.compactW {
-		g.statsW = 230
-	}
-	g.statsRow = g.compactH || g.stackInfos
-
-	availH := g.trafficH - 2*g.pad - g.headH - gapHB
-	bodyMin, shareNoDonut, shareDonut := 150.0, 124.0, 150.0
-	if g.compactH {
-		bodyMin, shareNoDonut = 132, 96
-	}
-	const shareGap = 10.0
-	// Real data only: the share band exists solely when a live session has
-	// classified bytes. Otherwise the chart body keeps the whole remainder.
-	g.showShare = u.m.connected && u.m.shareTotal > 0 &&
-		availH >= bodyMin+shareGap+shareNoDonut && g.trafficH >= 210
-	g.showDonut = g.showShare && !g.statsRow && availH >= bodyMin+shareGap+shareDonut
-	g.shareH = 0
-	if g.showShare {
-		g.shareH = shareNoDonut
-		if g.showDonut {
-			g.shareH = shareDonut
+	// Tighten the gaps when the card is short enough that the mock's 170 key
+	// would not fit; keep a floor so the blocks never touch.
+	if g.heroH-(controls+gap1+gap2+gap3+170) < 0 {
+		deficit := controls + gap1 + gap2 + gap3 + 170 - g.heroH
+		take := math.Min(deficit, 9.0) // gap3 18 -> 9
+		gap3 -= take
+		deficit -= take
+		if deficit > 0 {
+			take = math.Min(deficit, 6.0) // gap2 14 -> 8
+			gap2 -= take
+			deficit -= take
 		}
-		g.bodyH = availH - shareGap - g.shareH
-	} else {
-		g.bodyH = availH
+		if deficit > 0 {
+			take = math.Min(deficit, 3.0) // gap1 7 -> 4
+			gap1 -= take
+			deficit -= take
+		}
+		if deficit > 0 {
+			// Nothing left but the key: it takes the remaining cut, down to a
+			// legibility floor. The card is then grown to keep the stack inside.
+			g.heroH = math.Min(math.Max(g.heroH, controls+gap1+gap2+gap3+110), g.heroH+deficit)
+		}
 	}
-	if g.bodyH < 70 {
-		g.bodyH = 70
+	// The key's size is capped as a SHARE of the card's width as well as an
+	// absolute 148. The mock's 170 was drawn on a 1440 page; on a 1014-wide
+	// window the same 170 dominates the card ("启动按钮太大了"). 0.19 of the
+	// card width keeps the mock's visual weight at every size.
+	ringCap := math.Min(148, g.w*0.19)
+	if ringCap < 96 {
+		ringCap = 96
 	}
-	g.bodyY = g.trafficY + g.pad + g.headH + gapHB
-	g.shareY = g.bodyY + g.bodyH + shareGap
+	ring := g.heroH - (controls + gap1 + gap2 + gap3)
+	if ring > ringCap {
+		ring = ringCap
+	}
+	if ring < 96 {
+		ring = 96
+	}
+	// The card is exactly its contents (plus a 2px hairline of clearance), so
+	// nothing can be painted outside it. It was 4px short here before: the
+	// stack's last element ended past the card's bottom edge and the pill was
+	// clipped by it.
+	if need := controls + gap1 + gap2 + gap3 + ring + 2; need > g.heroH {
+		g.heroH = need
+	}
+	g.ringSize = ring
+	g.ringW = math.Max(8, ring*12.0/170.0) // the mock's 12 on a 170 circle
+	g.discR = ring/2 - g.ringW/2 - 1
+
+	// The stack plus the card's own bottom padding is what the card must hold.
+	// heroPadB is not optional decoration: without it the pill sits ON the
+	// card's bottom edge ("快和第一个卡片的底边重合了").
+	stackH := controls + gap1 + gap2 + gap3 + ring
+	if h := g.heroY + stackH + heroPadB - g.heroY; h > g.heroH {
+		g.heroH = h
+	}
+	top := g.heroY + (g.heroH-stackH)/2
+	// Centring, but never so high that the bottom padding is spent on the top.
+	if lim := g.heroY + g.heroH - stackH - heroPadB; top > lim {
+		top = lim
+	}
+	if top < g.heroY+8 {
+		top = g.heroY + 8
+	}
+	g.wordY, g.wordH = top, wordH
+	g.uptimeY, g.uptimeH = top+wordH+gap1, subH
+	g.discCY = top + wordH + gap1 + subH + gap2 + ring/2
+	g.ddH = pillH
+	// The pill is sized to its CONTENT (paintHomeDropdown measures it and
+	// publishes the result back into g.ddW's own field): the mock's fixed 400
+	// was drawn on a 1440 page, and on a 1014 window it reads as an empty bar
+	// with a word in the middle. ddW here is only the fallback used before the
+	// first measurement.
+	g.ddW = math.Min(400, g.w-30)
+	g.ddX = g.cx - g.ddW/2
+	// The pill sits gap3 under the key, and the card reserves its own bottom
+	// padding below it — the pill used to touch the card's bottom edge, which
+	// is what "快和第一个卡片的底边重合了" describes.
+	g.ddY = top + wordH + gap1 + subH + gap2 + ring + gap3
+	g.retryH = retryH
+	g.retryY = g.ddY + pillH + retryG
+
+	g.infoY = g.heroY + g.heroH + gap
+	g.mapY = g.infoY + g.infoH + gap
+	g.mapH = u.dh - padBottom - g.mapY
+	if g.mapH < 96 {
+		g.mapH = 96
+	}
+	g.mapHeadH = 46
+	if g.mapH < 170 {
+		g.mapHeadH = 34
+	}
 	return g
 }
 
-// invalidateKeyBox asks for a repaint of just the region the connect key
-// animates in — its halo, the pulse rings, the status word and the session
-// clock below it. Everything else on the page is unchanged from the frame
-// already on screen.
+// invalidateKeyBox asks for a repaint of just the region the ring key animates
+// in — its halo, the arc, the state word and the session clock. Everything else
+// on the page is unchanged from the frame already on screen.
 //
 // Returns false when the geometry is not usable yet (before the first frame, on
 // another page, or a zero-size client area), so the caller can fall back to a
@@ -230,239 +243,301 @@ func (u *natUI) invalidateKeyBox() bool {
 	if g.discR <= 0 {
 		return false
 	}
-	// The halo reaches R+30 design px and the outer pulse ring R*1.22; 1.45
-	// leaves margin for both at every breakpoint.
+	// The halo reaches R+30 design px; 1.45 leaves margin for it at every
+	// breakpoint, and the box is widened upward to cover the state word.
 	reach := g.discR * 1.45
 	x := u.sx(g.cx - reach)
-	y := u.sy(g.discCY - reach)
+	y := u.sy(g.wordY)
 	w := u.s(reach * 2)
-	h := u.s(reach * 2)
+	h := u.sy(g.discCY+reach) - y
 	if bottom := u.sy(g.uptimeY + g.uptimeH); bottom > y+h {
 		h = bottom - y
 	}
 	return u.invalidateRect(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
 }
 
-// paintHome paints the home page.
+// paintHome paints the page.
 func (u *natUI) paintHome(c *walk.Canvas) {
 	g := u.homeLayout()
 	t := time.Now()
-	u.paintConnectButton(c, g.cx, g.discCY, g.discR)
-	u.span("按键", t)
+	u.paintHero(c, g)
+	u.span("主卡", t)
 	t = time.Now()
-	u.paintHomeUptime(c, g)
-	u.span("时钟", t)
+	u.paintInfoBar(c, g)
+	u.span("信息条", t)
 	t = time.Now()
-	u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
-	u.span("下拉", t)
-	if g.showHint {
-		t = time.Now()
-		u.paintHomeHints(c, g)
-		u.span("提示", t)
-	}
-	t = time.Now()
-	u.paintInfoCard(c, g.x, g.infoY, g.w, g.infoH, g)
-	u.span("信息卡", t)
-	t = time.Now()
-	u.paintTrafficCard(c, g.x, g.trafficY, g.w, g.trafficH, g)
-	u.span("流量卡", t)
-	// Home has no page head, so the appearance pills live in its top-right.
-	t = time.Now()
-	u.paintAppearancePills(c, 18)
-	u.span("外观", t)
+	u.paintMapCard(c, g)
+	u.span("地图卡", t)
 }
 
-// paintHomeUptime is the large mono session clock on its own line below the
-// key. Connected reads the session uptime; connecting reads the attempt's
-// elapsed time (mm:ss under an hour) so the wait is measurable; idle keeps the
-// slot empty so the vertical rhythm does not jump between states.
-func (u *natUI) paintHomeUptime(c *walk.Canvas, g homeGeo) {
-	var d time.Duration
+// ---------------------------------------------------------------------------
+// Hero card: state word, session line, ring key, protocol pill
+// ---------------------------------------------------------------------------
+
+// paintHero is the mock's hero card: one white surface with the state word, a
+// measured second line, the ring key and the protocol pill, all centred on the
+// card's own axis.
+func (u *natUI) paintHeroWord(c *walk.Canvas, g homeGeo) {
+	// State word. The colour is the state, so the word alone answers "what is
+	// happening" from across the room; 直连中 is its own state because a tunnel
+	// that is up while the host proxy points elsewhere must not say 已连接.
+	connecting := u.m.connecting || u.m.working
+	word, col := tr("未连接"), th.dim
 	switch {
+	case u.m.connected && connecting:
+		word, col = tr("正在断开"), th.warn
+	case u.m.connected && u.m.proxyLost:
+		word, col = tr("直连中"), th.warn
 	case u.m.connected:
-		d = sessionUptime(u.m.status)
-	case (u.m.connecting || u.m.working) && !u.m.connectAt.IsZero():
-		d = time.Since(u.m.connectAt)
-	default:
-		return
+		word, col = tr("已连接"), th.ok
+	case connecting:
+		word, col = tr("正在连接"), th.text
+	case g.failed:
+		word, col = tr("连接失败"), th.bad
 	}
-	txt := clockText(d)
-	if !u.m.connected && d < time.Hour {
-		s := int64(d.Seconds())
-		txt = fmt.Sprintf("%02d:%02d", s/60, s%60)
-	}
-	u.textC(c, txt, u.f.fmonoL, th.dim,
-		u.r(g.cx-120, g.uptimeY, 240, g.uptimeH))
+	u.textC(c, word, u.f.f17b, col, u.r(g.x, g.wordY, g.w, g.wordH))
 }
 
-// ---------------------------------------------------------------------------
-// Connect key (v5 tech hexagon)
-// ---------------------------------------------------------------------------
+func (u *natUI) canPaintKeyBoxOnly(bounds walk.Rectangle, pxW, pxH int) bool {
+	if u.m == nil || u.m.page != pageHome || u.m.dropOpen != "" || u.m.topOverlay() != nil || u.mapNeedSettle {
+		return false
+	}
+	if bounds.Width <= 0 || bounds.Height <= 0 || (bounds.Width >= pxW && bounds.Height >= pxH) {
+		return false
+	}
+	g := u.homeLayout()
+	// Stay strictly inside the Hero card's solid interior so rounded corners,
+	// shadow, border, info bar and map card remain untouched in the backbuffer.
+	minX, minY := u.sx(g.x)+3, u.sy(g.heroY)+3
+	maxX, maxY := u.sx(g.x+g.w)-3, u.sy(g.heroY+g.heroH)-3
+	if bounds.X < minX || bounds.Y < minY || bounds.X+bounds.Width > maxX || bounds.Y+bounds.Height > maxY {
+		return false
+	}
+	return !g.showRetry || bounds.Y+bounds.Height <= u.sy(g.retryY)
+}
 
-// paintConnectButton is the focal control: a rounded pointy-top hexagon with a
-// vertical state gradient, an outer trace ring with vertex nodes, side bracket
-// handles, an inner trace and a top gloss. The state word sits inside under the
-// white mark. Motion never rotates: connecting expands two hexagon pulse rings
-// and sweeps a scan band top-to-bottom while the brackets breathe; connected
-// pulses once per 3.4s and drifts the gloss sideways; idle only breathes halo.
-func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
+func (u *natUI) paintKeyBoxOnly(c *walk.Canvas, bounds walk.Rectangle) {
+	g := u.homeLayout()
+	u.fillRect(c, th.card, bounds)
+	u.paintHeroWord(c, g)
+	u.paintHomeLine(c, g)
+	u.paintRingKey(c, g)
+	if bounds.Y+bounds.Height > u.sy(g.ddY) {
+		if w, ok := u.homeDropdownWidth(c, g); ok {
+			g.ddW = w
+			g.ddX = g.cx - w/2
+		}
+		u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
+	}
+}
+
+func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
+	u.cardPlain(c, g.x, g.heroY, g.w, g.heroH)
+	u.paintHeroWord(c, g)
+
+	// Second line: the session clock once up, the elapsed attempt while one is
+	// running, the last attempt's duration otherwise.
+	u.paintHomeLine(c, g)
+
+	u.paintRingKey(c, g)
+
+	// Measure the pill's content and centre it, so the pill hugs what it says
+	// instead of being a 400-wide bar with a word in the middle.
+	if w, ok := u.homeDropdownWidth(c, g); ok {
+		g.ddW = w
+		g.ddX = g.cx - w/2
+	}
+	u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
+
+	if g.showRetry {
+		label := tr("重试")
+		bw := float64(u.measure(c, label, u.f.f13b))/u.k + 45
+		if bw < 90 {
+			bw = 90
+		}
+		r := u.r(g.cx-bw/2, g.retryY, bw, g.retryH)
+		bg := th.accent
+		if u.m.hover == "connect" {
+			bg = mix(th.accent, rx(255, 255, 255), 0.12)
+		}
+		u.fillRound(c, bg, r, pillRad(g.retryH))
+		u.textC(c, label, u.f.f13b, th.accentText, r)
+		u.addSpot("connect", r, true)
+	}
+}
+
+// paintHomeLine is the hero's second line: mono for anything that is a clock,
+// so the digits do not jitter between frames as the width changes.
+func (u *natUI) paintHomeLine(c *walk.Canvas, g homeGeo) {
+	connecting := u.m.connecting || u.m.working
+	box := u.r(g.x+16, g.uptimeY, g.w-32, g.uptimeH)
+	switch {
+	case u.m.connected && !connecting:
+		u.textC(c, clockText(sessionUptime(u.m.status)), u.f.fmonoM, th.faint, box)
+	case connecting && !u.m.connected && !u.m.connectAt.IsZero():
+		d := time.Since(u.m.connectAt)
+		s := int64(d.Seconds())
+		u.textC(c, trf("用时 %02d:%02d", s/60, s%60), u.f.fmonoM, th.faint, box)
+	case u.m.connected && connecting:
+		u.textC(c, tr("本次连接 ")+clockText(sessionUptime(u.m.status)), u.f.fmonoM, th.faint, box)
+	case g.failed:
+		line := trf("用时 %.1f 秒", u.m.connFailDur.Seconds())
+		if note := oneLine(u.m.connFailMsg, 46); note != "" {
+			line += " · " + note
+		}
+		u.textC(c, line, u.f.fmonoM, th.faint, box)
+	case u.m.connFailDur > 0:
+		u.textC(c, trf("上次连接用时 %.1f 秒", u.m.connFailDur.Seconds()), u.f.fmonoM, th.faint, box)
+	default:
+		u.textC(c, tr("点击圆形按键开始连接"), u.f.fmonoM, th.faint, box)
+	}
+}
+
+// paintRingKey is the mock's connect control: a full --track groove with a
+// state-coloured arc on top, a recessed inner disc, and the glyph. There is no
+// gradient, no scan band and no rotation of the body — the arc is the motion.
+func (u *natUI) paintRingKey(c *walk.Canvas, g homeGeo) {
 	connecting := u.m.connecting || u.m.working
 	connected := u.m.connected && !connecting
 	winding := connecting && (!u.m.connecting || u.m.cancelling)
-	light := th.window.R() >= 128
-	t := float64(time.Now().UnixNano()) / 1e9
-	// Halo and trace colours blend from the wallpaper actually painted under
-	// the key, so no dark disc rims the glow on the aurora/band backgrounds.
-	base := u.wallpaperAt(cx, cy+capH)
-
-	from, to, ring := th.hexFrom, th.hexTo, th.accent
-	switch {
-	case connected:
-		from, to, ring = th.connectFrom, th.connectTo, th.ok
-	case winding:
-		from, to, ring = mix(th.warn, rx(255, 255, 255), 0.28), th.warn, th.warn
-	}
+	failed := g.failed && !connecting
 	clickable := (!u.m.working || u.m.connecting) && !u.m.cancelling
-	R := r
-	if u.m.hover == "connect" && clickable {
-		R = r * 1.02
-	}
 
-	// Halo behind the key, breathing on a state-dependent period.
-	glowStr, period, amp := 0.10, 3.6, 0.02
+	t := float64(time.Now().UnixNano()) / 1e9
+	cx, cy, r, sw := g.cx, g.discCY, g.discR, g.ringW
+
+	// Which state colour the arc and glyph take.
+	arc, glyph := th.accent, th.text
 	switch {
 	case connected:
-		glowStr, amp = 0.16, 0.03
+		arc, glyph = th.ok, th.ok
+	case failed:
+		arc, glyph = th.bad, th.bad
 	case winding:
-		glowStr, period, amp = 0.12, 2.2, 0.04
+		arc, glyph = th.warn, th.text
 	case connecting:
-		glowStr, period, amp = 0.14, 2.2, 0.05
+		arc, glyph = th.accent, th.text
 	}
-	if !light {
-		glowStr += 0.06
-	}
-	glowStr += amp * (0.5 + 0.5*math.Sin(2*math.Pi*t/period))
-	u.glowAlpha(c, cx, cy, R+30, R+30, ring, glowStr, 0)
 
-	// Expanding hexagon pulses: two staggered while connecting, one slow once
-	// the tunnel is up. Scale + fade only, no rotation anywhere.
-	if connecting {
-		for _, off := range []float64{0, 1.2} {
-			ph := math.Mod(t+off, 2.4) / 2.4
-			u.hexStroke(c, mix(base, ring, 0.42*(1-ph)),
-				u.hexPoints(cx, cy, R*1.045*(1+0.17*ph), R*0.2), 2)
+	// Halo: a soft breath behind the disc, only while something is in flight or
+	// the tunnel is up. Idle draws none — a glow around a button that is not
+	// doing anything is decoration that reads as activity.
+	if connected || connecting {
+		str, period := 0.10, 3.4
+		if connecting {
+			str, period = 0.13, 2.0
 		}
-	} else if connected {
-		ph := math.Mod(t, 3.4) / 3.4
-		u.hexStroke(c, mix(base, ring, 0.30*(1-ph)),
-			u.hexPoints(cx, cy, R*1.045*(1+0.12*ph), R*0.2), 2)
+		str += 0.03 * (0.5 + 0.5*math.Sin(2*math.Pi*t/period))
+		u.glowAlpha(c, cx, cy, r+26, r+26, arc, str, 0)
 	}
 
-	// Soft hexagon glow hugging the body, then the outer trace ring + nodes.
-	u.glowAlpha(c, cx, cy+3, R+12, R+12, to, 0.16, R/(R+12))
-	u.hexStroke(c, mix(base, ring, 0.35), u.hexPoints(cx, cy, R*1.15, R*0.22), 1.6)
-	nodeA := 0.45
-	if connecting {
-		nodeA = 0.3 + 0.55*(0.5+0.5*math.Sin(2*math.Pi*t/1.6))
-	} else if connected {
-		nodeA = 0.6
-	}
-	for _, v := range hexVerts(cx, cy, R*1.15) {
-		u.circleFill(c, mix(base, ring, nodeA), v[0], v[1], 2.4)
-	}
-	// Side brackets breathe while connecting, steady otherwise.
-	brkA := 0.35
-	if connecting {
-		brkA = 0.35 + 0.6*(0.5+0.5*math.Sin(2*math.Pi*t/1.6))
-	} else if connected {
-		brkA = 0.6
-	}
-	brkCol := mix(base, ring, brkA)
-	u.hexBracket(c, brkCol, cx, cy, R, -1, 4.5)
-	u.hexBracket(c, brkCol, cx, cy, R, 1, 4.5)
-
-	// Body: exact-width gradient rows inside the rounded hexagon.
-	main := hexDesign(cx, cy, R, R*0.2)
-	u.hexFillGrad(c, main, from, to, cy, R)
-	// Top gloss; drifts sideways once connected.
-	gx := cx
-	if connected {
-		gx = cx + 5*math.Sin(2*math.Pi*t/4.5)
-	}
-	u.softEllipse(c, mix(from, to, 0.28), rx(255, 255, 255), gx, cy-R*0.435, R*0.565, R*0.24, 0.32)
-	// Scan band sweeping down while connecting (translation, not rotation).
-	if connecting {
-		ph := math.Mod(t, 2.2) / 2.2
-		e := ph * ph * (3 - 2*ph)
-		u.hexScan(c, main, from, to, cy, R, cy-R-30+e*(2*R+60), 30)
-	}
-	// Rim light + inner trace.
-	mid := mix(from, to, 0.5)
-	rimA := 0.16
-	if light {
-		rimA = 0.30
-	}
-	u.hexStroke(c, mix(mid, rx(255, 255, 255), rimA), u.hexPoints(cx, cy, R, R*0.2), 1.2)
-	u.hexStroke(c, mix(mid, rx(255, 255, 255), 0.16), u.hexPoints(cx, cy, R*0.826, R*0.16), 1.2)
-
-	// Mark: white power glyph, white check once the tunnel is up.
-	gy := cy - R*0.16
-	g := R * 0.56
-	if connected {
-		u.polylineW(c, rx(255, 255, 255), []walk.Point{
-			u.p(cx-0.34*g, gy+0.02*g),
-			u.p(cx-0.08*g, gy+0.28*g),
-			u.p(cx+0.38*g, gy-0.24*g),
-		}, 0.14*g)
-	} else {
-		u.powerGlyph(c, cx, gy, g, rx(255, 255, 255))
+	// Track, then the arc.
+	u.circleStrokeW(c, th.track, cx, cy, r, sw)
+	frac, start := u.ringFraction(t, connected, connecting, winding, failed)
+	if frac > 0 {
+		if frac >= 0.999 {
+			u.circleStrokeW(c, arc, cx, cy, r, sw)
+		} else {
+			u.arcW(c, arc, cx, cy, r, sw, start, start+360*frac)
+		}
 	}
 
-	// State word inside the hexagon, beneath the mark.
-	labelY := cy + R*0.30
-	labelH := math.Min(20, math.Max(13, R*0.28))
-	lf := u.f.f12b
-	if r < 60 {
-		lf = u.f.f9
-	}
-	label := tr("连接")
+	// Inner disc + glyph.
+	inner := r - sw/2 - 2
+	u.circleFill(c, th.inset, cx, cy, inner)
+	gs := inner * 1.18
 	switch {
-	case connected && u.m.proxyLost:
-		// The tunnel is up but the host proxy was taken over by another client,
-		// so traffic is leaving directly. "已连接" here would be a lie about
-		// where the user's packets go.
-		label = tr("直连中")
 	case connected:
-		label = tr("已连接")
-	case winding:
-		label = tr("断开中")
-		if u.m.cancelling {
-			label = tr("正在取消")
-		}
-	case connecting:
-		label = tr("连接中")
+		u.polylineW(c, glyph, []walk.Point{
+			u.p(cx-gs*0.24, cy+gs*0.02),
+			u.p(cx-gs*0.05, cy+gs*0.21),
+			u.p(cx+gs*0.26, cy-gs*0.20),
+		}, math.Max(2.4, gs*0.10))
+	default:
+		u.powerGlyph(c, cx, cy, gs*0.82, glyph)
 	}
-	u.textC(c, label, lf, rx(255, 255, 255), u.r(cx-R*0.86, labelY, R*1.72, labelH))
-	// Hit area is the key's bounding circle plus a small margin. It stays
-	// clickable while connecting: that click cancels the attempt.
-	u.addSpot("connect", u.r(cx-r-8, cy-r-8, (r+8)*2, (r+8)*2), clickable)
+
+	// Hit area is the ring's bounding circle plus a small margin; it stays
+	// clickable while connecting so that click cancels the attempt.
+	u.addSpot("connect", u.r(cx-g.ringSize/2-8, cy-g.ringSize/2-8, g.ringSize+16, g.ringSize+16), clickable)
+}
+
+// ringFraction returns how much of the circle the state arc covers and where it
+// starts (degrees, 0 = 3 o'clock). The values are the mock's dash lengths over
+// its 392 circumference; connecting is animated because the pipeline has no
+// percentage to report and a frozen arc reads as a hung attempt.
+func (u *natUI) ringFraction(t float64, connected, connecting, winding, failed bool) (frac, start float64) {
+	const top = -90.0
+	switch {
+	case connected:
+		return 1, top
+	case failed:
+		return 0, top
+	case winding:
+		return 0.30, top
+	case connecting:
+		// A constant-length arc travelling at constant speed. The previous
+		// version modulated the length with a sine AND rotated the start, so the
+		// arc visibly rocked back and forth ("正一下倒一下"); a fixed sweep that
+		// only rotates reads as a spinner, which is what an unpriced wait is.
+		return 0.30, top + math.Mod(t*220, 360)
+	default:
+		// Idle draws NO arc. The mock's idle frame has an 88/392 dash, but on
+		// screen it reads as "a fifth of the way connected" on a button that is
+		// doing nothing — the approved light/dark idle shots show a bare track,
+		// and a stray blue arc there was the first thing reported as a bug.
+		return 0, top
+	}
 }
 
 // ---------------------------------------------------------------------------
-// Protocol selector
+// Protocol / node pill
 // ---------------------------------------------------------------------------
 
-// paintHomeDropdown is the wide selector under the disc. In subscription mode it
-// is the front-node picker — flag (or the auto bolt) + name + measured latency,
+// homeDropdownWidth measures the pill's natural width: the widest label it can
+// show in this mode, plus the icon, the caption and its own padding. Reported in
+// design units, clamped to a sane range so a long node name cannot turn the pill
+// into a bar that spans the card.
+func (u *natUI) homeDropdownWidth(c *walk.Canvas, g homeGeo) (float64, bool) {
+	if g.ddH <= 0 {
+		return 0, false
+	}
+	// widest = the content that will actually be drawn, not a fixed guess.
+	var label string
+	caption := tr("协议")
+	if u.m.set.ConnMode == "subscription" {
+		name, _, _, _ := u.homeActiveProxy()
+		label = tr("自动选择")
+		if name != "" {
+			label = clipName(name)
+		}
+	} else {
+		label = protoDisplayName(u.m.proto)
+	}
+	tw := float64(u.measure(c, label, u.f.f14))/u.k
+	cw := float64(u.measure(c, caption, u.f.f8))/u.k
+	// icon 13.5 + gap 6.75 + label + 6 + caption, then 96 of pill padding and
+	// the chevron well.
+	w := 13.5 + 6.75 + tw + 6 + cw + 96
+	if w < 240 {
+		w = 240
+	}
+	if max := math.Min(400, g.w-30); w > max {
+		w = max
+	}
+	return w, true
+}
+
+// paintHomeDropdown is the wide pill under the key. In subscription mode it is
+// the front-node picker — flag (or the auto bolt) + name + measured latency,
 // opening the latency-sorted node list; in WARP mode it is the protocol picker —
-// shield + protocol name, opening the six-protocol list. One pill, two meanings,
-// both wired to the same business actions the node page already uses.
+// shield + protocol name + the 协议 caption, opening the six-protocol list. One
+// pill, two meanings, both wired to the same actions the node page uses.
 func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 	box := u.r(x, y, w, h)
-	u.shadowRound(c, box, pillRad(h), shadowTint(), th.window)
-	u.fillRound(c, th.card, box, pillRad(h))
+	u.fillRound(c, th.inset, box, pillRad(h))
 	u.strokeRound(c, th.line, box, pillRad(h))
-	enabled := !u.m.working && !u.m.connecting
+	enabled := !u.m.connecting && !u.m.cancelling
 	sub := u.m.set.ConnMode == "subscription"
 	hoverID := "drop:proto"
 	if sub {
@@ -472,22 +547,22 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 		u.strokeRound(c, th.accentLine, box, pillRad(h))
 	}
 
-	const padX = 16.0
+	const padX = 34.5 // the mock's 46 on a 400-wide pill
 	if sub {
 		name, cc, ms, hasMS := u.homeActiveProxy()
 		lx := x + padX
 		switch {
 		case u.m.set.SubAutoSelect:
-			bs := h - 16
-			u.fillRound(c, mix(th.accent2, th.card, 0.82), u.r(lx, y+8, bs, bs), 8)
-			u.icon(c, "bolt", lx+bs*0.24, y+8+bs*0.24, bs*0.52, th.accent2)
-			lx += bs + 10
+			bs := h - 13.5
+			u.fillRound(c, mix(th.accent2, th.inset, 0.82), u.r(lx, y+6.75, bs, bs), 6)
+			u.icon(c, "bolt", lx+bs*0.24, y+6.75+bs*0.24, bs*0.52, th.accent2)
+			lx += bs + 6.75
 		case cc != "":
-			u.flagChip(c, lx, y+(h-16)/2, 24, 16, cc)
-			lx += 24 + 10
+			u.flagChip(c, lx, y+(h-12)/2, 18, 12, cc)
+			lx += 18 + 6.75
 		default:
-			u.icon(c, "globe", lx, y+h/2-9, 18, th.accent)
-			lx += 18 + 10
+			u.icon(c, "globe", lx, y+h/2-6.75, 13.5, th.accent)
+			lx += 13.5 + 6.75
 		}
 		label := tr("自动选择")
 		switch {
@@ -500,574 +575,681 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 		}
 		latW := 0.0
 		if hasMS {
-			latW = u.textW(itoa(int64(ms))+"ms", 11) + 14
+			latW = u.textW(itoa(int64(ms))+"ms", 10) + 10
 		}
-		labelW := w - (lx - x) - latW - 34
-		u.textL(c, label, u.f.f13b, th.text, u.r(lx, y, labelW, h))
+		labelW := w - (lx - x) - latW - 26
+		u.textL(c, label, u.f.f14, th.text, u.r(lx, y, labelW, h))
 		if hasMS {
-			u.textR(c, itoa(int64(ms))+"ms", u.f.f10b, homeLatColor(ms), u.r(x+w-latW-30, y, latW, h))
+			u.textR(c, itoa(int64(ms))+"ms", u.f.f10b, homeLatColor(ms), u.r(x+w-latW-24, y, latW, h))
 		}
-		u.icon(c, "chevron", x+w-28, y+h/2-6.5, 13, th.faint)
+		u.icon(c, "chevron", x+w-19, y+h/2-5, 10, th.faint)
 		u.addSpot("drop:homenode", box, enabled)
 		return
 	}
-	u.icon(c, "shield", x+padX, y+h/2-11, 22, th.accent)
-	u.textL(c, protoDisplayName(u.m.proto), u.f.f13b, th.text, u.r(x+padX+32, y, w-padX-66, h))
-	u.icon(c, "chevron", x+w-28, y+h/2-6.5, 13, th.faint)
+
+	// WARP mode: icon + name, centred as one group like the mock's
+	// layers-icon / WireGuard / 协议 row.
+	name := protoDisplayName(u.m.proto)
+	cap := tr("协议")
+	nw := float64(u.measure(c, name, u.f.f14)) / u.k
+	cw := float64(u.measure(c, cap, u.f.f8)) / u.k
+	const (
+		is  = 13.5
+		gap = 6.75
+	)
+	groupW := is + gap + nw + 6 + cw
+	gx := x + (w-groupW)/2
+	u.icon(c, "shield", gx, y+h/2-is/2, is, th.dim)
+	u.txt(c, gx+is+gap, y, nw+4, h, name, u.f.f14, th.text)
+	u.txt(c, gx+is+gap+nw+6, y+2, cw+4, h, cap, u.f.f8, th.faint)
+	u.icon(c, "chevron", x+w-19, y+h/2-5, 10, th.dim)
 	u.addSpot("drop:proto", box, enabled)
 }
 
-// paintHomeHints is the band under the selector. WARP-in-WARP keeps its
-// interactive outer/inner chain chips here — the only place the chain is chosen,
-// so homeLayout forces this band to survive even the compact heights. Every other
-// layout shows read-only state chips summarising the session at a glance.
-func (u *natUI) paintHomeHints(c *walk.Canvas, g homeGeo) {
-	if g.wwarp {
-		u.paintWWarpChips(c, g.cx, g.hintY)
-		return
-	}
-	mode := tr("WARP 模式")
-	if u.m.set.ConnMode == "subscription" {
-		mode = tr("订阅模式")
-	}
-	exit := tr("直连")
-	if u.m.openvpn {
-		exit = "VPN Gate"
-	} else if u.m.psiphon {
-		exit = "Psiphon"
-	}
-	route := presetLabel(u.m.set.ProxyMode)
-	capture := tr("系统代理")
-	if u.m.set.CaptureMode == captureTun {
-		capture = "TUN"
-	}
-	labels := []string{
-		mode,
-		tr("出口方式") + " " + exit,
-		tr("规则分流") + " " + route,
-		tr("接管") + " " + capture,
-	}
-	const gap = 8.0
-	total := -gap
-	for _, l := range labels {
-		total += chipWidth(l) + gap
-	}
-	x := g.cx - total/2
-	if x < g.x {
-		x = g.x
-	}
-	for _, l := range labels {
-		x += u.hintChip(c, l, x, g.hintY+1) + gap
-	}
-}
-
-// hintChip is a passive (non-clickable) state pill: recessed surface, faint
-// label, no hit spot. It reads as a caption, not a control.
-func (u *natUI) hintChip(c *walk.Canvas, label string, x, y float64) float64 {
-	w := chipWidth(label)
-	r := u.r(x, y, w, 24)
-	u.fillRound(c, th.inset, r, pillRad(24))
-	u.strokeRound(c, th.line2, r, pillRad(24))
-	u.textC(c, label, u.f.f8, th.dim, r)
-	return w
-}
-
-// paintWWarpChips is the carrier/inner pair, shown only for WARP-in-WARP.
-func (u *natUI) paintWWarpChips(c *walk.Canvas, cx, y float64) {
-	total := 190.0 + 12 + 190.0
-	x := cx - total/2
-	u.txt(c, x, y+4, 34, 18, tr("外层"), u.f.f8, th.dim)
-	u.chainChips(c, x+38, y, "outer:", u.m.outerProto)
-	x2 := x + 190 + 12
-	u.txt(c, x2, y+4, 34, 18, tr("内层"), u.f.f8, th.dim)
-	u.chainChips(c, x2+38, y, "inner:", u.m.innerProto)
-}
-
-func (u *natUI) chainChips(c *walk.Canvas, x, y float64, prefix, cur string) {
-	for i, p := range []string{protoWG, protoAWG} {
-		u.chipAt(c, prefix+p, strings.ToUpper(p), x+float64(i)*54, y, cur == p, !u.m.working && !u.m.connecting)
-	}
-}
-
 // ---------------------------------------------------------------------------
-// Info card: IP / country / latency
+// Info bar: exit IP / country / latency in one card
 // ---------------------------------------------------------------------------
 
-// paintInfoCard is the reference's row of three separate tiles — exit IP,
-// country, latency — each with a round tinted badge (or the flag) on the left and
-// the label over the value to its right. The badge is centred on the text block,
-// not pinned to the card's top edge, and the value sits on the label's left edge,
-// which is what makes the row read as aligned rather than hand-placed. Badge size
-// and tile height come from the breakpoint table (g), so the row stays
-// proportionate to the connect disc above it instead of competing with it.
-func (u *natUI) paintInfoCard(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	const gap = 16.0
-	badge := g.badge
-	padX := 18.0
-	labelH, valueH := 16.0, 26.0
-	valueFont := u.f.f17b
-	if g.compactH {
-		padX, labelH, valueH, valueFont = 14, 14, 22, u.f.f15b
+// paintInfoBar is the mock's single 88-tall strip: three equal cells separated by
+// hairline dividers, each a small caption over a mono value. One card instead of
+// three tiles — the three numbers answer one question ("where am I coming from,
+// and how good is it"), so they belong on one surface.
+func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
+	u.cardPlain(c, g.x, g.infoY, g.w, g.infoH)
+	cw := g.w / 3
+	divH := 30.0
+	for i := 1; i < 3; i++ {
+		x := g.x + cw*float64(i)
+		u.fillRect(c, th.line, u.r(x, g.infoY+(g.infoH-divH)/2, 1, divH))
 	}
-	blockH := labelH + 4 + valueH
-	textX := padX + badge + 14
+	capH2 := 11.0
+	capY := g.infoY + g.infoH/2 - 16
+	valY := capY + capH2 + 6
 
-	type tile struct{ x, y, w, h float64 }
-	tiles := make([]tile, 3)
-	if g.stackInfos {
-		for i := range tiles {
-			tiles[i] = tile{x, y + float64(i)*(h+10), w, h}
-		}
-	} else {
-		cw := (w - gap*2) / 3
-		for i := range tiles {
-			tiles[i] = tile{x + float64(i)*(cw+gap), y, cw, h}
-		}
-	}
-	geom := func(t tile) (labelY, valueY, badgeY float64) {
-		labelY = t.y + (t.h-blockH)/2
-		valueY = labelY + labelH + 4
-		badgeY = labelY + (blockH-badge)/2
-		return
-	}
-
-	// Exit IP (本机IP while idle): a blue pin badge, the address, and a copy
-	// affordance that follows the measured value width.
-	t := tiles[0]
-	u.cardPlain(c, t.x, t.y, t.w, t.h)
-	labelY, valueY, badgeY := geom(t)
-	u.homeBadge(c, t.x+padX, badgeY, badge, "pin", th.up)
-	ipLabel := tr("本机IP")
-	v6Sub := ""
+	// Cell 1: exit IP (the LAN address while idle). The mock draws the address
+	// alone; the copy affordance is the whole cell's click target, so no icon
+	// sits next to the digits (it read as a smudge on the address).
+	cellX := g.x
+	ipLabel := tr("本机 IP")
 	if u.m.connected {
-		ipLabel = tr("出口IP")
-		v6Sub = distinctExitIPv6(u.m.status)
-		if g.compactH && v6Sub != "" {
-			ipLabel = tr("出口IP · IPv6")
-		}
+		ipLabel = tr("出口 IP")
 	}
-	if !g.compactH && v6Sub != "" {
-		labelY -= 6
-		valueY -= 6
-	}
-	u.txt(c, t.x+textX, labelY, t.w-textX-padX, labelH, ipLabel, u.f.f8, th.dim)
+	u.textC(c, ipLabel, u.f.f8, th.dim, u.r(cellX, capY, cw, capH2))
 	ip := u.displayIP()
 	if ip == "" {
-		u.txt(c, t.x+textX, valueY, t.w-textX-padX, valueH, "—", valueFont, th.faint)
+		u.textC(c, "—", u.f.fmonoV, th.faint, u.r(cellX, valY, cw, 20))
 	} else {
-		ipFont := valueFont
-		if strings.Contains(ip, ":") || len(ip) > 18 {
-			ipFont = u.f.f11b
-			if g.compactH || len(ip) > 28 {
-				ipFont = u.f.f10b
-			}
+		font := u.f.fmonoV
+		if len(ip) > 20 {
+			font = u.f.fmono
 		}
-		u.txt(c, t.x+textX, valueY, t.w-textX-padX-30, valueH, ip, ipFont, th.text)
-		ipW := float64(u.measure(c, ip, ipFont)) / u.k
-		cx := t.x + textX + ipW + 8
-		if cx > t.x+t.w-30 {
-			cx = t.x + t.w - 30
-		}
-		u.iconButton(c, cx, valueY+(valueH-22)/2, 22, "copyip", "copy", true)
-	}
-	if !g.compactH && v6Sub != "" {
-		u.txt(c, t.x+textX, valueY+valueH-1, t.w-textX-padX, 14, "v6 "+v6Sub, u.f.f8, th.dim)
+		u.textC(c, ip, font, th.text, u.r(cellX, valY, cw, 20))
+		u.addSpot("copyip", u.r(cellX, g.infoY, cw, g.infoH), true)
 	}
 
-	// Country / region: the flag when known, a cyan globe before the first geo
-	// answer. No osRegionCC() fallback — the Windows UI locale is not the
-	// machine's location, and using it painted a foreign flag on every launch.
-	t = tiles[1]
-	u.cardPlain(c, t.x, t.y, t.w, t.h)
-	labelY, valueY, badgeY = geom(t)
-	cc, _ := u.displayGeo()
-	if cc == "" {
-		u.homeBadge(c, t.x+padX, badgeY, badge, "globe", th.accent2)
-	} else {
-		fh := badge * 0.675
-		u.flagChip(c, t.x+padX, badgeY+(badge-fh)/2, badge, fh, cc)
+	// Cell 2: country + its second name. Gated on the tunnel: the cached
+	// geolocation describes the last EXIT address, so printing it beside a LAN
+	// IP claimed a country the machine was not in ("192.168.5.8 · 美国").
+	cellX = g.x + cw
+	u.textC(c, tr("国家 / 地区"), u.f.f8, th.dim, u.r(cellX, capY, cw, capH2))
+	cc, city := "", ""
+	if u.m.connected {
+		cc, city = u.displayGeo()
 	}
-	u.txt(c, t.x+textX, labelY, t.w-textX-padX, labelH, tr("国家/地区"), u.f.f8, th.dim)
 	if cc == "" {
-		label := tr("—")
-		if !u.m.connected {
-			label = tr("本机")
-		}
-		u.txt(c, t.x+textX, valueY, t.w-textX-padX, valueH, label, valueFont, th.faint)
+		u.textC(c, "—", u.f.f17, th.faint, u.r(cellX, valY, cw, 20))
 	} else {
-		u.txt(c, t.x+textX, valueY, t.w-textX-padX, valueH, regionLabel(cc), valueFont, th.text)
+		name := regionLabel(cc)
+		sub := regionSubName(cc)
+		if city != "" {
+			sub = strings.TrimSpace(regionSubName(cc) + " · " + city)
+		}
+		nw := float64(u.measure(c, name, u.f.f17)) / u.k
+		sw := 0.0
+		if sub != "" {
+			sw = float64(u.measure(c, sub, u.f.f8))/u.k + 6
+		}
+		const flagW = 16.5
+		groupW := flagW + 6 + nw + sw
+		gx := cellX + (cw-groupW)/2
+		u.flagChip(c, gx, valY+2, flagW, flagW, cc)
+		u.txt(c, gx+flagW+6, valY, nw+4, 20, name, u.f.f17, th.text)
+		if sub != "" {
+			u.txt(c, gx+flagW+6+nw, valY+3, sw+4, 16, sub, u.f.f8, th.faint)
+		}
 	}
 
-	// Latency: an amber clock badge, the number and its unit once connected, a
-	// placeholder until the first sample, an honest dash while idle.
-	t = tiles[2]
-	u.cardPlain(c, t.x, t.y, t.w, t.h)
-	labelY, valueY, badgeY = geom(t)
-	u.homeBadge(c, t.x+padX, badgeY, badge, "clock", th.warn)
-	u.txt(c, t.x+textX, labelY, t.w-textX-padX, labelH, tr("延迟"), u.f.f8, th.dim)
+	// Cell 3: latency.
+	cellX = g.x + 2*cw
+	u.textC(c, tr("延迟"), u.f.f8, th.dim, u.r(cellX, capY, cw, capH2))
 	ms := u.m.latency
 	switch {
 	case u.m.connected && ms > 0:
-		num := itoa(ms)
-		u.txt(c, t.x+textX, valueY, 110, valueH, num, valueFont, th.text)
-		u.txt(c, t.x+textX+u.textW(num, 15)+6, valueY+valueH-19, 40, 18, "ms", u.f.f8, th.dim)
+		u.textC(c, itoa(ms)+" ms", u.f.fmonoV, homeLatColor(int(ms)), u.r(cellX, valY, cw, 20))
 	case u.m.connected:
-		u.txt(c, t.x+textX, valueY+2, t.w-textX-padX, valueH, tr("检测中…"), u.f.f13, th.faint)
+		u.textC(c, tr("检测中…"), u.f.f9, th.faint, u.r(cellX, valY, cw, 20))
 	default:
-		u.txt(c, t.x+textX, valueY, t.w-textX-padX, valueH, "—", valueFont, th.faint)
+		u.textC(c, "—", u.f.fmonoV, th.faint, u.r(cellX, valY, cw, 20))
 	}
 }
 
-// homeBadge is the round tinted icon at the head of an info tile: a soft disc of
-// the tile's accent, a faint rim, and the glyph centred inside. size is the
-// diameter, so the three tiles share one metric whatever the leading element is.
-func (u *natUI) homeBadge(c *walk.Canvas, x, y, size float64, kind string, col walk.Color) {
-	u.circleFill(c, mix(col, th.card, 0.86), x+size/2, y+size/2, size/2)
-	u.circleStrokeW(c, mix(col, th.card, 0.60), x+size/2, y+size/2, size/2-0.5, 1)
-	u.icon(c, kind, x+size*0.27, y+size*0.27, size*0.46, col)
+// ---------------------------------------------------------------------------
+// Node map card
+// ---------------------------------------------------------------------------
+
+// paintMapCard is the mock's map panel: a head row (title, node count, live
+// rates) over a dot-matrix world map with one marker per country that actually
+// has nodes.
+//
+// The dot matrix is a cached bitmap, not a per-frame scan: point-in-polygon over
+// ~5000 grid points times twelve land masses is a few million operations, which
+// is more than a whole frame's budget. The bitmap is rebuilt only when its size
+// or the palette changes, exactly like the window wallpaper.
+func (u *natUI) paintMapCard(c *walk.Canvas, g homeGeo) {
+	u.cardPlain(c, g.x, g.mapY, g.w, g.mapH)
+
+	// Head: title + node count on the left, the mock's tool cluster on the
+	// right (地图/列表 switch, zoom pair, locate).
+	headCY := g.mapY + g.mapHeadH/2
+	padX := 13.5
+	pinS := 11.25
+	u.icon(c, "pin", g.x+padX, headCY-pinS/2, pinS, th.accent)
+	title := tr("节点地图")
+	tw := float64(u.measure(c, title, u.f.f10))/u.k + 4
+	tx := g.x + padX + pinS + 6
+	u.txt(c, tx, g.mapY, tw, g.mapHeadH, title, u.f.f10, th.text)
+	countries := u.mapNodeCountries()
+	total := 0
+	for _, n := range countries {
+		total += n
+	}
+	u.txt(c, tx+tw+4, g.mapY, 150, g.mapHeadH, trf("共 %d 个节点", total), u.f.f8, th.faint)
+	u.paintMapTools(c, g, tx+tw+4)
+
+	u.hline(c, g.x+1, g.mapY+g.mapHeadH, g.w-2, th.line)
+
+	bodyY := g.mapY + g.mapHeadH
+	bodyH := g.mapH - g.mapHeadH
+	if bodyH < 30 {
+		return
+	}
+	// The body is a rectangle inside a rounded card: clip it to the card's own
+	// outline, or its square corners paint over the two bottom rounded ones and
+	// over the 1px border, which is what the mock's overflow:hidden prevents.
+	restore := u.clipRoundedCard(c, g.x, g.mapY, g.w, g.mapH, g.x+1, bodyY, g.w-2, bodyH)
+	defer restore()
+	if u.m.mapList {
+		u.paintMapList(c, g.x+1, bodyY, g.w-2, bodyH, countries)
+		return
+	}
+	u.paintNodeMap(c, g.x+1, bodyY, g.w-2, bodyH, countries)
+	// The map is a draggable surface, not a picture: registering the body as one
+	// spot is what lets onDown/onMove grab it. The head's own buttons are
+	// registered later (paintMapTools) and therefore win the hit test.
+	u.addSpot("map:pan", u.r(g.x+1, bodyY, g.w-2, bodyH), true)
 }
 
-// ---------------------------------------------------------------------------
-// Traffic card: live chart + per-direction stats + application share
-// ---------------------------------------------------------------------------
+// paintMapTools draws the head's right cluster, right to left: 定位, the zoom
+// pair, then the 地图/列表 switch. Each control is a real spot — a dead button on
+// a card that looks interactive is worse than no button.
+func (u *natUI) paintMapTools(c *walk.Canvas, g homeGeo, reserveX float64) {
+	cy := g.mapY + g.mapHeadH/2
+	right := g.x + g.w - 13.5
+	btnH := 18.0
+	if g.mapHeadH < 30 {
+		btnH = 16.0
+	}
+	// 定位: a pill with an icon and a label.
+	locLabel := tr("定位")
+	lw := float64(u.measure(c, locLabel, u.f.f8))/u.k + 26
+	lr := u.r(right-lw, cy-btnH/2, lw, btnH)
+	u.fillRound(c, th.inset, lr, btnH/2)
+	u.strokeRound(c, th.line, lr, btnH/2)
+	u.icon(c, "pin", right-lw+7, cy-4.5, 9, th.dim)
+	u.txt(c, right-lw+17, cy-btnH/2, lw-19, btnH, locLabel, u.f.f8, th.dim)
+	u.addSpot("map:locate", lr, true)
+	right -= lw + 6
 
-// paintTrafficCard fills the remainder below the info row. Its height is whatever
-// the fixed hero/info budget leaves, so it can never push the connect disc or the
-// exit-IP row upward. Inside, the head and the chart/stats body come first; the
-// application-share band only appears when a live session has classified bytes
-// AND the remainder is tall enough — otherwise the chart keeps the whole space.
-func (u *natUI) paintTrafficCard(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	u.cardPlain(c, x, y, w, h)
-	pad := g.pad
-	u.paintTrafficHead(c, x+pad, y+pad, w-2*pad, g.headH, g)
-
-	bodyX := x + pad
-	bodyW := w - 2*pad
-	if g.statsRow {
-		// Short layout: chart on top, the three stat tiles in a row beneath it.
-		statsH := 78.0
-		chartH := g.bodyH - statsH - 10
-		if chartH < 50 {
-			chartH = 50
-			statsH = g.bodyH - chartH - 10
-			if statsH < 40 {
-				statsH = 40
-			}
+	// Zoom pair, right to left: + then −, the way the mock draws them.
+	plusX := right - btnH
+	minusX := plusX - 3 - btnH
+	for _, b := range []struct {
+		id     string
+		x      float64
+		isPlus bool
+	}{{"map:zoomout", minusX, false}, {"map:zoomin", plusX, true}} {
+		r := u.r(b.x, cy-btnH/2, btnH, btnH)
+		u.circleFill(c, th.inset, b.x+btnH/2, cy, btnH/2)
+		u.circleStrokeW(c, th.line, b.x+btnH/2, cy, btnH/2, 1)
+		u.fillRect(c, th.dim, u.r(b.x+5, cy-0.6, btnH-10, 1.2))
+		if b.isPlus {
+			u.fillRect(c, th.dim, u.r(b.x+btnH/2-0.6, cy-5, 1.2, btnH-10))
 		}
-		u.paintTrafficChart(c, bodyX, g.bodyY, bodyW, chartH, g)
-		u.paintTrafficStatsRow(c, bodyX, g.bodyY+chartH+10, bodyW, statsH, g)
-	} else {
-		chartW := bodyW - g.statsW - 18
-		u.paintTrafficChart(c, bodyX, g.bodyY, chartW, g.bodyH, g)
-		u.paintTrafficStatsColumn(c, bodyX+chartW+18, g.bodyY, g.statsW, g.bodyH, g)
+		u.addSpot(b.id, r, true)
 	}
-	if g.showShare {
-		u.paintTrafficShare(c, bodyX, g.shareY, bodyW, g.shareH, g)
+	right = minusX - 6
+
+	// 地图 / 列表 switch. Each half names the view it selects, so clicking the
+	// half you are already on is a no-op instead of a flip.
+	labels := []struct {
+		id, label string
+		on        bool
+	}{
+		{"map:view:map", tr("地图"), !u.m.mapList},
+		{"map:view:list", tr("列表"), u.m.mapList},
 	}
+	widths := make([]float64, len(labels))
+	segW := 0.0
+	for i, it := range labels {
+		widths[i] = float64(u.measure(c, it.label, u.f.f8))/u.k + 18
+		segW += widths[i]
+	}
+	segH := btnH + 4
+	sr := u.r(right-segW-4, cy-segH/2, segW+4, segH)
+	u.fillRound(c, th.inset, sr, 7)
+	u.strokeRound(c, th.line, sr, 7)
+	sx := right - segW
+	for i, it := range labels {
+		tr := u.r(sx, cy-segH/2+2, widths[i], segH-4)
+		if it.on {
+			u.fillRound(c, th.overlay, tr, 5)
+		}
+		col := th.dim
+		if it.on {
+			col = th.text
+		}
+		u.textC(c, it.label, u.f.f8, col, tr)
+		u.addSpot(it.id, tr, true)
+		sx += widths[i]
+	}
+	_ = reserveX
 }
 
-// paintTrafficHead is the panel's title row: title, a pulsing "live" badge while
-// connected, the down/up legend, and the time-window chip pinned to the right.
-func (u *natUI) paintTrafficHead(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	title := tr("实时流量")
-	u.txt(c, x, y, 150, h, title, u.f.f13b, th.text)
-	tx := x + float64(u.measure(c, title, u.f.f13b))/u.k + 14
-
-	wlabel := tr("最近 60 秒")
-	ww := float64(u.measure(c, wlabel, u.f.f8))/u.k + 22
-	wr := u.r(x+w-ww, y+(h-22)/2, ww, 22)
-
-	if u.m.connected {
-		lw := 54.0
-		lr := u.r(tx, y+(h-22)/2, lw, 22)
-		u.fillRound(c, mix(th.ok, th.card, 0.88), lr, pillRad(22))
-		u.strokeRound(c, mix(th.ok, th.card, 0.62), lr, pillRad(22))
-		u.statusDot(c, tx+13, y+h/2, 3, th.ok2)
-		u.txt(c, tx+21, y+(h-18)/2, lw-26, 18, tr("实时"), u.f.f8, th.ok2)
-		tx += lw + 16
-	}
-	// Legend, only while it fits clear of the window chip.
-	for _, lg := range []struct {
+// paintMapList is the 列表 half of the head switch: the same countries the map
+// plots, as a compact table. It exists because the switch is in the mock and a
+// switch that does nothing is a lie.
+func (u *natUI) paintMapList(c *walk.Canvas, x, y, w, h float64, countries map[string]int) {
+	u.fillRect(c, th.inset, u.r(x, y, w, h))
+	type row struct {
+		cc    string
+		n     int
 		label string
-		col   walk.Color
-	}{{tr("下载"), th.ok2}, {tr("上传"), th.up}} {
-		lw := 14 + float64(u.measure(c, lg.label, u.f.f8))/u.k + 16
-		if tx+lw > x+w-ww-12 {
-			break
+	}
+	rows := make([]row, 0, len(countries))
+	for cc, n := range countries {
+		rows = append(rows, row{cc, n, regionLabel(cc)})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].n != rows[j].n {
+			return rows[i].n > rows[j].n
 		}
-		u.fillRound(c, lg.col, u.r(tx, y+h/2-4.5, 9, 9), 3)
-		u.txt(c, tx+14, y+(h-18)/2, lw, 18, lg.label, u.f.f8, th.dim)
-		tx += lw
+		return rows[i].label < rows[j].label
+	})
+	const rowH = 26.0
+	padX := 13.5
+	max := int((h - 6) / rowH)
+	if max > len(rows) {
+		max = len(rows)
 	}
-	u.fillRound(c, th.inset, wr, pillRad(22))
-	u.strokeRound(c, th.line2, wr, pillRad(22))
-	u.textC(c, wlabel, u.f.f8, th.faint, wr)
-}
-
-// paintTrafficChart is the smoothed down/up area chart with a labelled gridline
-// axis, mirroring the reference: green download beneath blue upload, a bright
-// endpoint dot on each, and round-number MB/s / KB/s gridlines. The window is the
-// last 30 samples (≈60s at the 2s poll cadence), so the "最近 60 秒" chip is honest.
-func (u *natUI) paintTrafficChart(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	dS := lastN(u.m.downRates, 30)
-	uS := lastN(u.m.upRates, 30)
-	peak := nicePeak(maxSeries(dS, uS))
-	padL, padR, padT, padB := 48.0, 8.0, 6.0, 4.0
-	if g.compactH {
-		padL = 40
-	}
-	// A fixed gutter clips wide axis labels; size it to the widest one.
-	for _, f := range []float64{0, 0.5, 1} {
-		if lw := float64(u.measure(c, axisRate(peak, f), u.f.fmono))/u.k + 12; lw > padL {
-			padL = lw
-		}
-	}
-	plotX := x + padL
-	plotW := w - padL - padR
-	plotY := y + padT
-	plotH := h - padT - padB
-	if plotW < 24 || plotH < 24 {
+	if max <= 0 {
 		return
 	}
-
-	// Gridlines at 0 / ½ / 1 of the peak, dashed, with a right-aligned axis label.
-	for _, f := range []float64{0, 0.5, 1} {
-		gy := plotY + plotH*(1-f)
-		u.dashedHLine(c, plotX, gy, plotW, th.line2)
-		u.textR(c, axisRate(peak, f), u.f.fmono, th.faint, u.r(x, gy-8, padL-8, 16))
-	}
-
-	base := plotY + plotH
-	if len(dS) < 2 && len(uS) < 2 {
-		u.textC(c, tr("等待数据"), u.f.f9, th.faint, u.r(plotX, plotY, plotW, plotH))
-		return
-	}
-	// Download area + line (green), then upload (blue) on top.
-	if len(dS) > 1 {
-		pts := u.curveSamples(plotX, plotY, plotW, plotH, dS, peak, 4)
-		u.curveFill(c, pts, base, mix(th.card, th.ok2, 0.20), plotW/float64(len(dS)*4)+0.8)
-		u.polylineW(c, th.ok2, pts, 2.2)
-		last := pts[len(pts)-1]
-		ex, ey := u.ux(last.X), u.uy(last.Y)
-		u.circleFill(c, mix(th.ok2, th.card, 0.70), ex, ey, 7)
-		u.circleFill(c, th.ok2, ex, ey, 3.6)
-	}
-	if len(uS) > 1 {
-		pts := u.curveSamples(plotX, plotY, plotW, plotH, uS, peak, 4)
-		u.curveFill(c, pts, base, mix(th.card, th.up, 0.18), plotW/float64(len(uS)*4)+0.8)
-		u.polylineW(c, th.up, pts, 2.0)
-		last := pts[len(pts)-1]
-		ex, ey := u.ux(last.X), u.uy(last.Y)
-		u.circleFill(c, mix(th.up, th.card, 0.70), ex, ey, 6)
-		u.circleFill(c, th.up, ex, ey, 3.2)
+	for i := 0; i < max; i++ {
+		ry := y + 3 + float64(i)*rowH
+		if i%2 == 1 {
+			u.fillRect(c, mix(th.inset, th.card, 0.55), u.r(x, ry, w, rowH))
+		}
+		r := rows[i]
+		u.flagChip(c, x+padX, ry+(rowH-11)/2, 16.5, 11, r.cc)
+		u.txt(c, x+padX+22, ry, 140, rowH, r.label, u.f.f9, th.text)
+		u.textR(c, itoa(int64(r.n)), u.f.fmono, th.dim, u.r(x+w-padX-80, ry, 80, rowH))
 	}
 }
 
-// paintTrafficStatsColumn is the right-hand stack: a download tile, an upload
-// tile, and the session-total card. Tile heights adapt to the body; the
-// cumulative/peak second row only appears when a tile is tall enough for it.
-func (u *natUI) paintTrafficStatsColumn(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	const gap = 8.0
-	totalH := 48.0
-	tileH := (h - totalH - gap*2) / 2
-	if tileH < 46 {
-		tileH = 46
+// mapView is the lon/lat window the map is projected through. Zooming narrows
+// it around the focused point, which is what makes 定位 meaningful: the map
+// re-centres on the node you are actually exiting through.
+type mapView struct{ lon0, lon1, lat0, lat1 float64 }
+
+// mapFocus is the point the map is centred on, and it follows the session: the
+// EXIT country once a tunnel is up, the machine's own country before that. That
+// is the whole point of the panel — connecting must visibly move the map from
+// "here" to "there", and a map that never moves is a picture, not a map.
+//
+// It deliberately does not fall back to m.status.Country while disconnected:
+// that field still holds the previous session's exit, which is how the info bar
+// once claimed "192.168.x.x · 美国".
+func (u *natUI) mapFocus() (float64, float64) {
+	cc, _ := u.displayGeo()
+	if !u.m.connected {
+		// displayGeo already returns the local country while idle; only look at
+		// the exit when a tunnel is actually up.
+		cc = u.m.localCC
 	}
-	u.paintRateTile(c, x, y, w, tileH, "down", tr("下载"), th.ok2, lastOf(u.m.downRates), u.m.sessionDown, u.m.peakDown)
-	u.paintRateTile(c, x, y+tileH+gap, w, tileH, "up", tr("上传"), th.up, lastOf(u.m.upRates), u.m.sessionUp, u.m.peakUp)
-	u.paintSessionTotal(c, x, y+2*(tileH+gap), w, totalH)
+	if lon, lat, ok := countryLonLat(cc); ok {
+		return lon, lat
+	}
+	return 15, 25 // middle of the populated world, not the empty Pacific
 }
 
-// paintTrafficStatsRow is the short-layout variant: the same three tiles side by
-// side beneath the chart.
-func (u *natUI) paintTrafficStatsRow(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	const gap = 8.0
-	cw := (w - gap*2) / 3
-	u.paintRateTile(c, x, y, cw, h, "down", tr("下载"), th.ok2, lastOf(u.m.downRates), u.m.sessionDown, u.m.peakDown)
-	u.paintRateTile(c, x+cw+gap, y, cw, h, "up", tr("上传"), th.up, lastOf(u.m.upRates), u.m.sessionUp, u.m.peakUp)
-	u.paintSessionTotal(c, x+2*(cw+gap), y, cw, h)
+func (u *natUI) mapWindow() mapView {
+	// The map is always framed on the focus country — 1.8x is the default view,
+	// so the exit moving shows up as the land sliding under the marker instead
+	// of a dot moving across a world that fills the card anyway. 定位 drops back
+	// to the whole world.
+	zoom := 1.8
+	switch u.m.mapZoom {
+	case 0:
+		zoom = 1.8
+	case 1:
+		zoom = 2.6
+	case 2:
+		zoom = 3.6
+	}
+	if u.m.mapWorld {
+		return mapView{-180, 180, -58, 84}
+	}
+	flon, flat := u.mapFocusAnimated()
+	lonSpan := 360.0 / zoom
+	latSpan := 142.0 / zoom
+	lon0 := flon - lonSpan/2
+	lat0 := flat - latSpan/2
+	// Keep the window inside the projection's own bounds instead of letting it
+	// run off the edge and paint an empty margin.
+	if lon0 < -180 {
+		lon0 = -180
+	}
+	if lon0+lonSpan > 180 {
+		lon0 = 180 - lonSpan
+	}
+	if lat0 < -58 {
+		lat0 = -58
+	}
+	if lat0+latSpan > 84 {
+		lat0 = 84 - latSpan
+	}
+	return mapView{lon0, lon0 + lonSpan, lat0, lat0 + latSpan}
 }
 
-// paintRateTile is one direction's stat: an arrow badge, the label, the live rate
-// in the direction's colour, and (when tall enough) the cumulative total and the
-// session peak beneath it.
-func (u *natUI) paintRateTile(c *walk.Canvas, x, y, w, h float64, kind, label string, col walk.Color, rate, total, peak int64) {
-	box := u.r(x, y, w, h)
-	u.fillRound(c, th.inset, box, 13)
-	u.strokeRound(c, th.line2, box, 13)
-	const pad = 13.0
-	bs := 30.0
-	showSecond := h >= 74
-	blockH := 44.0
-	if showSecond {
-		blockH += 20
-	}
-	by := y + (h-blockH)/2
-	badgeY := by + (44-bs)/2
-	u.fillRound(c, mix(col, th.card, 0.84), u.r(x+pad, badgeY, bs, bs), 9)
-	u.icon(c, kind, x+pad+bs*0.24, badgeY+bs*0.24, bs*0.52, col)
-	lx := x + pad + bs + 10
-	u.txt(c, lx, by, w-(lx-x)-pad, 16, label, u.f.f9, th.dim)
-	num, unit := splitRate(speedText(rate))
-	u.txt(c, lx, by+17, 130, 26, num, u.f.f16b, col)
-	if unit != "" {
-		u.txt(c, lx+float64(u.measure(c, num, u.f.f16b))/u.k+5, by+25, 72, 16, unit, u.f.f8, th.dim)
-	}
-	if showSecond {
-		r2y := by + 48
-		u.txt(c, x+pad, r2y, (w-2*pad)/2, 14, tr("累计")+" "+byteText(total), u.f.f8, th.faint)
-		u.textR(c, tr("峰值")+" "+speedText(peak), u.f.f8, th.faint, u.r(x+w/2, r2y, w/2-pad, 14))
-	}
-}
+// mapMoveDur is how long the map takes to slide from the old focus to the new
+// one. Long enough to read as movement (the point of the panel), short enough
+// that it is not something to wait for.
+const mapMoveDur = 520 * time.Millisecond
 
-// paintSessionTotal is the blue→cyan total card: the run's cumulative bytes from
-// the core's /connections counters, labelled distinctly from the live share so
-// the two real numbers are never confused.
-func (u *natUI) paintSessionTotal(c *walk.Canvas, x, y, w, h float64) {
-	box := u.r(x, y, w, h)
-	u.fillRound(c, mix(th.accent, th.card, 0.88), box, 13)
-	// Horizontal blend toward cyan, inset so the rounded rim stays clean.
-	const steps = 20
-	ix, iw := x+13, w-26
-	if iw > 0 {
-		bw := iw / steps
-		for i := 0; i < steps; i++ {
-			t := float64(i) / (steps - 1)
-			u.fillRect(c, mix(mix(th.accent, th.card, 0.88), mix(th.accent2, th.card, 0.90), t),
-				u.r(ix+float64(i)*bw, y+2, bw+0.6, h-4))
+// mapFocusAnimated is mapFocus plus the two things the user asked for: the
+// user's own drag, and an easing transition when the focus changes (connect,
+// disconnect, or a switch to another exit country).
+//
+// The transition is driven by wall-clock time, not by a frame counter, so the
+// result is identical at any frame rate — and it costs nothing when idle: once
+// mapMoveDur has elapsed this is just mapFocus plus a constant, with no
+// allocation and no ticker.
+func (u *natUI) mapFocusAnimated() (float64, float64) {
+	targetLon, targetLat := u.mapFocus()
+	now := time.Now()
+	// Start a transition whenever the target moved. lastFocus is what the map was
+	// heading to last frame, so a country change mid-slide retargets cleanly.
+	if u.m.lastFocusLon != 0 || u.m.lastFocusLat != 0 {
+		if math.Abs(targetLon-u.m.lastFocusLon) > 0.01 || math.Abs(targetLat-u.m.lastFocusLat) > 0.01 {
+			// Start from wherever the map is RIGHT NOW, not from the previous
+			// target: otherwise a retarget mid-slide snaps back first.
+			u.m.fromLon, u.m.fromLat = u.mapEasedFocus()
+			u.m.focusAt = now
 		}
 	}
-	u.strokeRound(c, mix(th.accent2, th.card, 0.62), box, 13)
-	const pad = 14.0
-	u.txt(c, x+pad, y+(h-18)/2, w*0.55, 18, tr("本次会话总流量"), u.f.f9, th.dim)
-	num, unit := splitRate(byteText(u.m.sessionUp + u.m.sessionDown))
-	numW := float64(u.measure(c, num, u.f.f15b)) / u.k
-	unitW := float64(u.measure(c, unit, u.f.f8)) / u.k
-	rx0 := x + w - pad - numW - unitW - 6
-	u.txt(c, rx0, y+(h-22)/2, numW+4, 22, num, u.f.f15b, th.accent2)
-	u.txt(c, rx0+numW+6, y+(h-16)/2, unitW+4, 16, unit, u.f.f8, th.faint)
+	u.m.lastFocusLon, u.m.lastFocusLat = targetLon, targetLat
+	lon, lat := u.mapEasedFocus()
+	return lon + u.m.panLon, lat + u.m.panLat
 }
 
-// paintTrafficShare is the application-category band: a dashed separator, a
-// section title, then the donut (when there is room) beside the per-category
-// bars. Every byte here is classified from the core's live connection table —
-// nothing is invented, and a zero total hides the whole band upstream.
-func (u *natUI) paintTrafficShare(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	u.dashedHLine(c, x, y, w, th.line)
-	titleY := y + 8
-	u.txt(c, x, titleY, w, 16, tr("流量占比 · 按应用类别"), u.f.f9, th.dim)
-	rowY := titleY + 22
-	rowH := h - (rowY - y)
-	if rowH < 40 {
-		rowH = 40
+// mapEasedFocus interpolates from fromLon/fromLat to the live target with an
+// ease-out curve. t>=1 returns the target exactly, so a settled map is stable.
+func (u *natUI) mapEasedFocus() (float64, float64) {
+	tLon, tLat := u.mapFocus()
+	if u.m.focusAt.IsZero() {
+		return tLon, tLat
 	}
-	if g.showDonut {
-		donutW := 120.0
-		u.paintDonut(c, x+donutW/2, rowY+rowH/2, 44)
-		rx := x + donutW + 20
-		u.paintShareRows(c, rx, rowY, w-donutW-20, rowH, g)
+	t := float64(time.Since(u.m.focusAt)) / float64(mapMoveDur)
+	if t >= 1 {
+		return tLon, tLat
+	}
+	if t < 0 {
+		t = 0
+	}
+	// Ease-out cubic: fast at first, settling gently — reads as a camera move
+	// rather than as a linear scroll.
+	e := 1 - math.Pow(1-t, 3)
+	// Take the short way round the antimeridian, or a move from Japan to the
+	// US west coast would sweep across Asia instead of the Pacific.
+	dLon := tLon - u.m.fromLon
+	if dLon > 180 {
+		dLon -= 360
+	}
+	if dLon < -180 {
+		dLon += 360
+	}
+	return u.m.fromLon + dLon*e, u.m.fromLat + (tLat-u.m.fromLat)*e
+}
+
+// mapMoving reports whether the focus transition is still in flight, so the
+// frame loop knows it has to keep ticking. Idle maps cost nothing.
+func (u *natUI) mapMoving() bool {
+	if u.m.focusAt.IsZero() {
+		return false
+	}
+	if time.Since(u.m.focusAt) >= mapMoveDur {
+		return false
+	}
+	return true
+}
+
+// paintNodeMap draws the dot-matrix land and the node markers.
+func (u *natUI) paintNodeMap(c *walk.Canvas, x, y, w, h float64, countries map[string]int) {
+	r := u.r(x, y, w, h)
+	if r.Width < 8 || r.Height < 8 {
+		return
+	}
+	v := u.mapWindow()
+	sig := fmt.Sprintf("%d|%d|%v|%v|%.2f|%.2f|%.2f|%.2f",
+		r.Width, r.Height, th.inset, th.land, v.lon0, v.lon1, v.lat0, v.lat1)
+	// A full rebuild costs 45-65ms (measured: TestMapRebuildCost), which is
+	// three to four frames. Rebuilding per pointer move would make the map lag
+	// behind the drag, so while the pan is in flight the CACHED bitmap is
+	// copied with a pixel offset and only the newly exposed strip is left to
+	// the background fill. It is slightly wrong at the edges for the duration of
+	// the drag and is rebuilt crisply the moment the pointer comes up.
+	if (u.m.mapDrag || u.mapMoving()) && u.mapCV != nil && u.mapSig != "" && u.mapW == r.Width && u.mapH == r.Height && !u.mapReceding(v) {
+		dx := int(math.Round((u.mapShownLon0 - v.lon0) / (v.lon1 - v.lon0) * float64(r.Width)))
+		dy := int(math.Round((v.lat1 - u.mapShownLat1) / (v.lat1 - v.lat0) * float64(r.Height)))
+		u.fillRect(c, th.inset, r)
+		win.BitBlt(c.HDC(), int32(r.X+dx), int32(r.Y+dy), int32(r.Width), int32(r.Height),
+			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
+		if u.mapMoving() {
+			u.mapNeedSettle = true
+		}
 	} else {
-		u.paintShareRows(c, x, rowY, w, rowH, g)
-	}
-}
-
-// paintShareRows draws the five category bars: swatch, name, proportional bar,
-// percent, and byte size. The size column drops out on the narrowest layouts.
-func (u *natUI) paintShareRows(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
-	total := u.m.shareTotal
-	if total <= 0 {
-		return
-	}
-	cats := u.shareCats()
-	rh := h / float64(len(cats))
-	nw := 78.0
-	if g.compactW {
-		nw = 64
-	}
-	for i, cat := range cats {
-		ry := y + float64(i)*rh
-		cy := ry + rh/2
-		pct := float64(cat.bytes) / float64(total) * 100
-		u.fillRound(c, cat.col, u.r(x, cy-4.5, 9, 9), 3)
-		u.txt(c, x+16, ry, nw, rh, cat.label, u.f.f8, th.dim)
-		barX := x + 16 + nw + 8
-		pcW, szW := 40.0, 70.0
-		barW := w - (barX - x) - pcW - szW - 16
-		if barW < 24 {
-			barW = 24
-			szW = 0
-		}
-		u.fillRound(c, th.inset, u.r(barX, cy-3, barW, 6), 3)
-		if pct > 0 {
-			fw := barW * pct / 100
-			if fw < 3 {
-				fw = 3
+		u.mapNeedSettle = false
+		if u.mapCV == nil || u.mapSig != sig {
+			if u.rebuildMap(r.Width, r.Height, v, sig) == nil {
+				u.fillRect(c, th.inset, r)
+				return
 			}
-			u.fillRound(c, cat.col, u.r(barX, cy-3, fw, 6), 3)
+			u.mapShownLon0, u.mapShownLat1 = v.lon0, v.lat1
 		}
-		u.textR(c, fmt.Sprintf("%.0f%%", pct), u.f.f8, th.text, u.r(barX+barW+8, ry, pcW, rh))
-		if szW > 0 {
-			u.textR(c, byteText(cat.bytes), u.f.f8, th.faint, u.r(x+w-szW, ry, szW, rh))
-		}
+		win.BitBlt(c.HDC(), int32(r.X), int32(r.Y), int32(r.Width), int32(r.Height),
+			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
 	}
-}
 
-// paintDonut is the category ring: a recessed track with one coloured arc per
-// category (small gaps between segments) and the session's classified total in
-// the centre. Segments start at 12 o'clock and sweep clockwise.
-func (u *natUI) paintDonut(c *walk.Canvas, cx, cy, r float64) {
-	total := u.m.shareTotal
-	if total <= 0 {
-		return
+	// Markers, drawn live because they move with the session.
+	pxOf := func(lon float64) float64 { return x + (lon-v.lon0)/(v.lon1-v.lon0)*w }
+	pyOf := func(lat float64) float64 { return y + (v.lat1-lat)/(v.lat1-v.lat0)*h }
+
+	activeCC, _ := u.displayGeo()
+	if activeCC == "" && u.m.connected {
+		activeCC = u.m.status.Country
 	}
-	width := r * 0.30
-	u.ring(c, th.inset, th.card, cx, cy, r, width)
-	start := -90.0
-	for _, cat := range u.shareCats() {
-		if cat.bytes <= 0 {
+	for cc, n := range countries {
+		lon, lat, ok := countryLonLat(cc)
+		if !ok || strings.EqualFold(cc, activeCC) {
 			continue
 		}
-		sweep := float64(cat.bytes) / float64(total) * 360
-		a1, a2 := start+1.5, start+sweep-1.5
-		if a2 > a1 {
-			u.arcW(c, cat.col, cx, cy, r-width/2, width, a1, a2)
+		px, py := pxOf(lon), pyOf(lat)
+		if px < x+4 || px > x+w-4 || py < y+4 || py > y+h-4 {
+			continue
 		}
-		start += sweep
-	}
-	u.textC(c, fmt.Sprintf("%.2f", float64(total)/(1<<30)), u.f.f13b, th.text, u.r(cx-r, cy-13, 2*r, 16))
-	u.textC(c, tr("GB 总量"), u.f.f8, th.faint, u.r(cx-r, cy+3, 2*r, 12))
-}
-
-// shareCat is one application category's label, colour and classified bytes.
-type shareCat struct {
-	label string
-	col   walk.Color
-	bytes int64
-}
-
-// shareCats pairs the five category slots with their display label and colour.
-// The order and hues match the reference legend so the donut, bars and chart
-// read as one system.
-func (u *natUI) shareCats() []shareCat {
-	return []shareCat{
-		{tr("流媒体视频"), th.ok2, u.m.shareBytes[shareStream]},
-		{tr("网页浏览"), th.up, u.m.shareBytes[shareWeb]},
-		{tr("文件传输"), th.accent2, u.m.shareBytes[shareFile]},
-		{tr("游戏加速"), th.warn, u.m.shareBytes[shareGame]},
-		{tr("其他"), th.mag, u.m.shareBytes[shareOther]},
-	}
-}
-
-// dashedHLine is the reference's dashed separator (4 on, 5 off), drawn as short
-// fills because GDI+ has no dash style on a cosmetic pen here.
-func (u *natUI) dashedHLine(c *walk.Canvas, x, y, w float64, col walk.Color) {
-	for dx := 0.0; dx < w; dx += 9 {
-		seg := 4.0
-		if dx+seg > w {
-			seg = w - dx
+		rad := 2.6
+		if n > 1 {
+			rad = 3.1
 		}
-		u.fillRect(c, col, u.r(x+dx, y, seg, 1))
+		u.circleFill(c, mix(th.ok, th.inset, 0.55), px, py, rad+1.5)
+		u.circleFill(c, th.ok, px, py, rad)
 	}
+	if lon, lat, ok := countryLonLat(activeCC); ok {
+		px, py := pxOf(lon), pyOf(lat)
+		if px >= x+14 && px <= x+w-14 && py >= y+10 && py <= y+h-10 {
+			u.paintMapActive(c, px, py, activeCC)
+		}
+	}
+}
+
+// paintMapActive draws the focused node: the mock's double ring around a small
+// gradient dot, with the country and city on a pill beside it.
+func (u *natUI) paintMapActive(c *walk.Canvas, px, py float64, cc string) {
+	t := float64(time.Now().UnixNano()) / 1e9
+	pulse := 0.5 + 0.5*math.Sin(2*math.Pi*t/2.4)
+	u.circleStrokeW(c, mix(th.inset, th.ok, 0.45+0.35*pulse), px, py, 12, 1)
+	u.circleStrokeW(c, mix(th.inset, th.ok, 0.6), px, py, 8.6, 1)
+	u.circleFill(c, th.ok, px, py, 5.6)
+	u.circleFill(c, rx(255, 255, 255), px, py, 1.6)
+
+	// Label pill: flag + country + city, like the mock's 东京 01 chip.
+	label := regionLabel(cc)
+	city := u.m.status.NodeCity
+	if city == "" {
+		city = regionSubName(cc)
+	}
+	lw := float64(u.measure(c, label, u.f.f9))/u.k + 34
+	cw := 0.0
+	if city != "" {
+		cw = float64(u.measure(c, city, u.f.f8))/u.k + 6
+	}
+	total := lw + cw
+	lx := px + 14
+	if lx+total > u.contentX()+u.contentW()-8 {
+		lx = px - 14 - total
+	}
+	r := u.r(lx, py-9, total, 18)
+	u.fillRound(c, th.card, r, 9)
+	u.strokeRound(c, th.line, r, 9)
+	u.flagChip(c, lx+5, py-4.5, 13.5, 9, cc)
+	u.txt(c, lx+22, py-9, lw-18, 18, label, u.f.f9, th.text)
+	if city != "" {
+		u.txt(c, lx+lw, py-9, cw+4, 18, city, u.f.f8, th.faint)
+	}
+}
+
+// rebuildMap renders the land dot matrix into an offscreen bitmap. Returns nil
+// when no bitmap could be made, so the caller can fall back to a flat fill
+// rather than showing a hole.
+func (u *natUI) rebuildMap(pxW, pxH int, v mapView, sig string) *walk.Bitmap {
+	u.disposeMap()
+	if pxW < 8 || pxH < 8 {
+		return nil
+	}
+	bmp, err := walk.NewBitmapForDPI(walk.Size{Width: pxW, Height: pxH}, 96)
+	if err != nil {
+		return nil
+	}
+	cv, err := walk.NewCanvasFromImage(bmp)
+	if err != nil {
+		bmp.Dispose()
+		return nil
+	}
+	u.fillRect(cv, th.inset, pxRect(0, 0, pxW, pxH))
+
+	// Dots are ~7 device px apart at 100%; while the map is being DRAGGED the
+	// pitch relaxes to 10, which nearly halves the onLand() evaluations and the
+	// ellipse fills. The difference is invisible at drag speed and keeps the
+	// pointer glued to the map instead of stepping behind it.
+	pitch := math.Max(3, 7*u.k)
+	rad := math.Max(0.9, 1.55*u.k)
+	if u.m.mapDrag {
+		pitch = math.Max(4, 10*u.k)
+		rad = math.Max(0.8, 1.25*u.k)
+	}
+	fw, fh := float64(pxW), float64(pxH)
+	// Select the solid brush and NULL_PEN once into cv.HDC() instead of doing
+	// 3,000+ SelectObject round-trips through cv.FillEllipsePixels.
+	hdc := cv.HDC()
+	hBrush := win.CreateBrushIndirect(&win.LOGBRUSH{LbStyle: win.BS_SOLID, LbColor: win.COLORREF(th.land)})
+	if hBrush != 0 {
+		oldBrush := win.SelectObject(hdc, win.HGDIOBJ(hBrush))
+		oldPen := win.SelectObject(hdc, win.GetStockObject(win.NULL_PEN))
+		dotSpan := int32(2*rad+1) + 1 // match FillEllipsePixels' sizeCorrection=1
+		for gy := pitch / 2; gy < fh; gy += pitch {
+			lat := v.lat1 - gy/fh*(v.lat1-v.lat0)
+			y0 := int32(gy - rad)
+			for gx := pitch / 2; gx < fw; gx += pitch {
+				lon := v.lon0 + gx/fw*(v.lon1-v.lon0)
+				if !onLand(lon, lat) && !nearLand(lon, lat, 1.2) {
+					continue
+				}
+				x0 := int32(gx - rad)
+				win.Ellipse(hdc, x0, y0, x0+dotSpan, y0+dotSpan)
+			}
+		}
+		win.SelectObject(hdc, oldPen)
+		win.SelectObject(hdc, oldBrush)
+		win.DeleteObject(win.HGDIOBJ(hBrush))
+	} else if brush := u.fillBrush(th.land); brush != nil {
+		for gy := pitch / 2; gy < fh; gy += pitch {
+			lat := v.lat1 - gy/fh*(v.lat1-v.lat0)
+			for gx := pitch / 2; gx < fw; gx += pitch {
+				lon := v.lon0 + gx/fw*(v.lon1-v.lon0)
+				if !onLand(lon, lat) && !nearLand(lon, lat, 1.2) {
+					continue
+				}
+				cv.FillEllipsePixels(brush, walk.Rectangle{
+					X: int(gx - rad), Y: int(gy - rad),
+					Width: int(2*rad + 1), Height: int(2*rad + 1),
+				})
+			}
+		}
+	}
+	u.mapBmp, u.mapCV, u.mapW, u.mapH, u.mapSig = bmp, cv, pxW, pxH, sig
+	u.mapShownLon0, u.mapShownLat1 = v.lon0, v.lat1
+	u.mapSpanLon, u.mapSpanLat = v.lon1-v.lon0, v.lat1-v.lat0
+	return bmp
+}
+
+// mapReceding reports whether the current view is a different SPAN than the
+// cached bitmap (a zoom or a resize), in which case an offset copy would smear
+// the dots and a rebuild is the only correct answer. Only a pure pan — same
+// span, different origin — can be copied.
+func (u *natUI) mapReceding(v mapView) bool {
+	if u.mapSpanLon <= 0 || u.mapSpanLat <= 0 {
+		return true
+	}
+	dLon := math.Abs((v.lon1 - v.lon0) - u.mapSpanLon)
+	dLat := math.Abs((v.lat1 - v.lat0) - u.mapSpanLat)
+	return dLon > 0.5 || dLat > 0.5
+}
+
+// disposeMap releases the cached land bitmap. Must run when the window goes away
+// or the palette changes; a stale bitmap is otherwise held for the process's
+// life and would paint the previous theme's land colour.
+func (u *natUI) disposeMap() {
+	if u.mapCV != nil {
+		u.mapCV.Dispose()
+		u.mapCV = nil
+	}
+	if u.mapBmp != nil {
+		u.mapBmp.Dispose()
+		u.mapBmp = nil
+	}
+	u.mapW, u.mapH = 0, 0
+	u.mapSig = ""
+}
+
+// mapNodeCountries counts the nodes per country for the active mode, so the map
+// plots what the list actually contains.
+func (u *natUI) mapNodeCountries() map[string]int {
+	out := map[string]int{}
+	if u.m.set.ConnMode == "subscription" {
+		// Straight over the stored list rather than subscriptionRows(): the map
+		// only needs a per-country count, and that helper sorts the whole list on
+		// every call — which on this page would mean a sort per frame.
+		for _, p := range u.m.set.CustomProxies {
+			if u.m.set.ActiveSub != "" && p.SubID != u.m.set.ActiveSub {
+				continue
+			}
+			if p.CC != "" {
+				out[p.CC]++
+			}
+		}
+		return out
+	}
+	for _, ce := range u.m.endpoints {
+		cc := ce.NodeISO
+		if cc == "" {
+			cc = ce.Country
+		}
+		if cc != "" {
+			out[cc]++
+		}
+	}
+	return out
+}
+
+
+// oneLine clips s to at most n runes and strips newlines, for the single-line
+// failure note under the state word.
+func oneLine(s string, n int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,9 +1270,18 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 	case "preset":
 		ax, ay, aw, ah := u.presetAnchor()
 		u.paintPresetPopup(c, ax, ay, aw, ah)
-	case "capture":
-		ax, ay, aw, ah := u.captureAnchor()
-		u.paintCapturePopup(c, ax, ay, aw, ah)
+	case "rank":
+		ax, ay, aw, ah := u.rankAnchor()
+		u.paintRankPopup(c, ax, ay, aw, ah)
+	case "lang":
+		ax, ay, aw, ah := u.settingsFieldAnchor()
+		u.paintLangPopup(c, ax, ay, aw, ah)
+	case "fontscale":
+		ax, ay, aw, ah := u.settingsFieldAnchor()
+		u.paintFontScalePopup(c, ax, ay, aw, ah)
+	case "theme":
+		ax, ay, aw, ah := u.settingsFieldAnchor()
+		u.paintThemePopup(c, ax, ay, aw, ah)
 	case "proto":
 		g := u.homeLayout()
 		u.paintProtoPopup(c, g.ddX, g.ddY, g.ddW, g.ddH)
@@ -1098,7 +1289,7 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 		g := u.homeLayout()
 		u.paintHomeNodePopup(c, g.ddX, g.ddY, g.ddW, g.ddH)
 	case "connmode":
-		ax, ay, aw, ah := u.modeConnAnchor()
+		ax, ay, aw, ah := u.connModeAnchor()
 		u.paintConnModePopup(c, ax, ay, aw, ah)
 	case "addmenu":
 		ax, ay, aw, ah := u.modeAddAnchor()
@@ -1244,7 +1435,7 @@ func (u *natUI) paintHomeNodePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 
 func (u *natUI) paintProtoPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 40.0
+		rowH = 30.0
 		pad  = 6.0
 	)
 	protos := []string{protoWG, protoAWG, protoWWarp, protoMASQUE, protoMASQUEH2, protoMASQUEMASQUE}
@@ -1253,7 +1444,7 @@ func (u *natUI) paintProtoPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(px, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	for i, p := range protos {
 		ry := py + pad + float64(i)*rowH
@@ -1285,44 +1476,35 @@ func (u *natUI) paintProtoPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 // Region popup (settings proxy tab) and the region table
 // ---------------------------------------------------------------------------
 
-// settingsFieldAnchor is the right-hand field box on a settings card: every
-// dropdown on that page is 228 wide and 30 tall, aligned to the card's right
-// padding, so one helper keeps the popups over the control that opened them
-// even while the single column is scrolled.
-func (u *natUI) settingsFieldAnchor(cardY, rowOff float64) (x, y, w, h float64) {
-	return u.contentX() + u.contentW() - 16 - 228, cardY + 40 + rowOff, 228, 30
+// settingsFieldAnchor is the rectangle of the control that opened the current
+// dropdown. The settings rows have per-row control widths (176 for the IP-family
+// box, 148 for the language box, 228 for the domain fields) and the column
+// scrolls, so a recomputed offset table would drift from where the control was
+// actually drawn. The paint pass publishes each control's design-space rectangle
+// to ctrlRect when a dropdown is open, and every anchor below returns it — one
+// source of truth for all popups.
+func (u *natUI) settingsFieldAnchor() (x, y, w, h float64) {
+	r := u.m.ctrlRect
+	if r.Width <= 0 {
+		return 0, 0, 0, 0
+	}
+	return float64(r.X), float64(r.Y), float64(r.Width), float64(r.Height)
 }
 
-// regionAnchor is the Psiphon egress dropdown in the exit/startup card.
-func (u *natUI) regionAnchor() (x, y, w, h float64) {
-	_, _, exit := u.settingsTops()
-	return u.settingsFieldAnchor(exit, 50)
-}
+// regionAnchor is the Psiphon egress dropdown.
+func (u *natUI) regionAnchor() (x, y, w, h float64) { return u.settingsFieldAnchor() }
 
-// openvpnRegionAnchor is the VPN Gate egress dropdown, one exit-toggle below
-// the Psiphon one in the same card.
-func (u *natUI) openvpnRegionAnchor() (x, y, w, h float64) {
-	_, _, exit := u.settingsTops()
-	return u.settingsFieldAnchor(exit, 154)
-}
+// openvpnRegionAnchor is the VPN Gate egress dropdown.
+func (u *natUI) openvpnRegionAnchor() (x, y, w, h float64) { return u.settingsFieldAnchor() }
 
-// familyAnchor is the address-family box in the connection card.
-func (u *natUI) familyAnchor() (x, y, w, h float64) {
-	conn, _, _ := u.settingsTops()
-	return u.settingsFieldAnchor(conn, 162)
-}
+// familyAnchor is the address-family box.
+func (u *natUI) familyAnchor() (x, y, w, h float64) { return u.settingsFieldAnchor() }
 
-// presetAnchor is the routing-preset dropdown in the split-rules card.
-func (u *natUI) presetAnchor() (x, y, w, h float64) {
-	_, routing, _ := u.settingsTops()
-	return u.settingsFieldAnchor(routing, 4)
-}
+// presetAnchor is the routing-preset dropdown.
+func (u *natUI) presetAnchor() (x, y, w, h float64) { return u.settingsFieldAnchor() }
 
-// captureAnchor is the capture-mode dropdown at the top of the connection card.
-func (u *natUI) captureAnchor() (x, y, w, h float64) {
-	conn, _, _ := u.settingsTops()
-	return u.settingsFieldAnchor(conn, 4)
-}
+// rankAnchor is the WARP endpoint-selection dropdown.
+func (u *natUI) rankAnchor() (x, y, w, h float64) { return u.settingsFieldAnchor() }
 
 // regionPopupRows is how many rows the Psiphon region popup shows at once; the
 // wheel scrolls the rest (the live egress set can exceed 30 countries).
@@ -1355,7 +1537,7 @@ func (u *natUI) paintRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(px, py, pw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	maxScroll := items - visible
 	if u.m.regionScroll > maxScroll {
@@ -1669,15 +1851,60 @@ func vpnCountrySub(c vpnGateCountry) string {
 	return trf("%d 个", c.Count)
 }
 
+// vpnPopupWidth sizes the picker to its CONTENT instead of a fixed 520: the
+// widest country name, the node columns (name / transport / latency / speed),
+// and the two header buttons, whichever needs more. A fixed 520 left a big
+// empty gutter on every row ("空白地方太多") while still being able to clip a
+// long name.
+func (u *natUI) vpnPopupWidth(c *walk.Canvas) float64 {
+	// Node row: flag+chevron gutter, name, transport chip, latency, speed.
+	node := 68.0 + 120.0 + 46.0 + 74.0 + 86.0 + 20.0
+	// Country row: flag, chevron, name, count/responded, min latency.
+	country := 68.0 + 90.0 + 132.0 + 74.0 + 32.0
+	w := math.Max(node, country)
+	// The widest country name sets the floor, so no row ever truncates it.
+	for _, co := range u.m.vpnCountries {
+		nw := 68.0 + float64(u.measure(c, vpnCountryName(co), u.f.f10))/u.k + 12
+		nw += 132 + 10 + 74 + 32 // right-hand columns
+		if nw > w {
+			w = nw
+		}
+	}
+	// Header: title + 延迟测试 + 刷新节点, plus the padding they need.
+	if hw := 16.0 + 60 + 8 + 82 + 8 + 96 + 16; hw > w {
+		w = hw
+	}
+	// The probe progress line is the longest thing in the popup: it carries the
+	// scope, the counter and the node id. Give it room to be read whole, and
+	// clamp the result so the popup stays a popover.
+	// Measured from the real format, not a translated sample: the longest the
+	// progress line ever gets is one full run with failures.
+	progSample := trf("延迟测试完成 %d/%d · %s · 成功 %d / 失败 %d", 999, 999,
+		trf("指定国家 %s · 共 %d 个", "JP", 999), 999, 999)
+	prog := float64(u.measure(c, progSample, u.f.f9))/u.k + 64
+	if prog > w {
+		w = prog
+	}
+	if w < 380 {
+		w = 380
+	}
+	if w > 620 {
+		w = 620
+	}
+	return w
+}
+
 func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
 		rowH      = 34.0
 		pad       = 6.0
-		pw        = 440.0 // 两枚头部按钮并排，较原来的 348 加宽，避免与标题文字重叠
-		headerH   = 36.0
-		progressH = 28.0 // 延迟测试按钮下方的进度行
+		headerH   = 34.0
+		progressH = 22.0 // 延迟测试进度条
 	)
+	pw := u.vpnPopupWidth(c)
 	empty := len(u.m.vpnCountries) == 0
+	logPanel := u.vpnPoolLogPanelH()
+	panelH := progressH + logPanel
 	rows := u.vpnPopupRows()
 	visible := len(rows)
 	if visible > vpnRegionPopupRows {
@@ -1689,7 +1916,7 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		// is the one control that must stay reachable when there is no list.
 		bodyRows = 1
 	}
-	ph := pad*2 + headerH + progressH + float64(bodyRows)*rowH
+	ph := pad*2 + headerH + panelH + float64(bodyRows)*rowH
 	px := ax + aw - pw
 	if px < 8 {
 		px = 8
@@ -1704,20 +1931,23 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(px, py, pw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	u.vpnPickerHeader(c, px, py+pad, pw, headerH)
 	u.vpnProbeProgressRow(c, px, py+pad+headerH, pw, progressH)
+	if logPanel > 0 {
+		u.vpnPoolLogPanel(c, px, py+pad+headerH+progressH, pw, logPanel)
+	}
 	if empty {
 		note := u.m.vpnPoolNote
 		if note == "" {
-			note = tr("暂无 VPN Gate 节点，点右上角刷新获取")
+			note = tr("暂无 VPN Gate 节点，点右上角「刷新节点」获取")
 		}
 		col := th.faint
 		if !u.m.vpnPoolBusy {
 			col = th.accent
 		}
-		u.txt(c, px+16, py+pad+headerH+progressH+(rowH-20)/2, pw-32, 20, note, u.f.f9, col)
+		u.txt(c, px+16, py+pad+headerH+panelH+(rowH-20)/2, pw-32, 20, note, u.f.f9, col)
 		return
 	}
 
@@ -1730,34 +1960,80 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	}
 	cur := u.m.set.OpenVPNRegion
 	pin := u.m.set.OpenVPNNode
-	top := py + pad + headerH + progressH
+	top := py + pad + headerH + panelH
 	for i := u.m.vpnScroll; i < u.m.vpnScroll+visible && i < len(rows); i++ {
 		ry := top + float64(i-u.m.vpnScroll)*rowH
 		row := rows[i]
 		switch row.kind {
 		case vpnRowAuto:
-			u.vpnRegionPopupRow(c, px, ry, pw, rowH, "", tr("自动选择（按延迟/可用性）"), "", cur == "" && pin == "")
+			u.vpnRegionPopupRow(c, px, ry, pw, rowH, "", tr("自动选择"), "", cur == "" && pin == "")
 		case vpnRowCountry:
+			// The country row carries the scope: clicking it SELECTS that
+			// country's nodes for the next 延迟测试 and leaves the popup open
+			// and expanded, so the newly tested numbers are visible. Only 自动选择
+			// (and picking a single node) closes the popup.
 			u.vpnCountryPopupRow(c, px, ry, pw, rowH, row.country, cur == row.cc, strings.EqualFold(u.m.vpnExpanded, row.cc))
 		case vpnRowCountryAuto:
-			u.vpnRegionPopupRow(c, px, ry, pw, rowH, row.cc,
-				// "自动选 X 里的节点" read as "automatic, all nodes" and made a
-				// 46-of-99 run look like the scope was broken. Say what it filters.
-				trf("只在 %s 国内自动选节点", vpnCountryName(row.country)),
-				vpnCountrySub(row.country), cur == row.cc && pin == "")
+			// This row and the country name above it do the SAME thing (select
+			// that country as the scope, popup stays open). It is kept because
+			// the mock has it and because it is the obvious target once the list
+			// is expanded — but it must not behave like the global 自动选择,
+			// which closes the popup.
+			u.vpnRegionPopupRowScoped(c, px, ry, pw, rowH, row.cc, tr("自动选择"), vpnCountrySub(row.country), cur == row.cc && pin == "")
 		case vpnRowNode:
 			u.vpnNodePopupRow(c, px, ry, pw, rowH, row.node, pin != "" && pin == row.node.id())
 		}
 	}
 }
 
+// vpnPoolLogPanelH is the height the refresh log needs right now. Zero hides
+// the panel entirely: an idle picker with nothing to say must not carry an
+// empty box, which is what makes a popover look unfinished.
+// vpnPoolLogPanelH is the height of the refresh tail: ONE line, always.
+//
+// It used to grow a row per step (5-8 rows on a real refresh), which pushed the
+// country list down by more than 100px every time the button was pressed — the
+// list visibly jumped and the popup had to be re-read. A single line with the
+// newest step answers "is it still working?" without moving anything.
+func (u *natUI) vpnPoolLogPanelH() float64 {
+	if len(u.m.vpnPoolLog) == 0 {
+		return 0
+	}
+	const lineH = 15.0
+	return 8 + lineH + 4
+}
+
+// vpnPoolLogPanel draws the 刷新节点 progress tail directly under the probe
+// row: one compact line per step, newest at the bottom, the error step in the
+// bad colour. It mirrors the 日志 page's anatomy (time + message) at popover
+// scale, so the same run reads the same way in both places.
+func (u *natUI) vpnPoolLogPanel(c *walk.Canvas, x, y, w, h float64) {
+	const lineH = 15.0
+	box := u.r(x+16, y+2, w-32, h-6)
+	u.fillRound(c, th.inset, box, 6)
+	// ONE line, no timestamp. The clock column answered "when did this happen"
+	// for a list of steps that the 日志 page still keeps in full; here the only
+	// question is "what is it doing right now", and a bare sentence reads
+	// better than a sentence squeezed next to a time it does not need.
+	ln := u.m.vpnPoolLog[len(u.m.vpnPoolLog)-1]
+	col := th.dim
+	if ln.err {
+		col = th.bad
+	}
+	u.txt(c, x+26, y+5, w-26-16, lineH, oneLine(ln.text, 110), u.f.f8, col)
+}
+
 // vpnProbeProgressRow sits directly under the 延迟测试 button. It shows the
 // scope (全部 / 指定国家 / 指定节点), the done/total counter, the node currently
 // being tested and a thin progress bar. Nothing here runs automatically: the
 // counters are only set by a manual button press.
+//
+// The refresh log (vpnPoolLogPanel) hangs below this row, so the row is kept to
+// one line: two stacked progress boxes read as a broken layout, not as two
+// separate features.
 func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
-	bar := u.r(x+16, y+2, w-32, h-6)
-	u.fillRound(c, th.chip, bar, 6)
+	bar := u.r(x+16, y+1, w-32, h-4)
+	u.fillRound(c, th.chip, bar, 5)
 	text := ""
 	switch {
 	case u.m.vpnProbeBusy:
@@ -1769,7 +2045,7 @@ func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 	default:
 		text = tr("节点未检测 · 点「延迟测试」做真实 OpenVPN 握手与下载测速")
 	}
-	u.txt(c, x+24, y+2, w-48, h-10, text, u.f.f9, th.text)
+	u.txt(c, x+24, y+1, w-48, h-3, text, u.f.f9, th.text)
 	if u.m.vpnProbeTotal > 0 {
 		ratio := float64(u.m.vpnProbeDone) / float64(u.m.vpnProbeTotal)
 		if ratio > 1 {
@@ -1778,27 +2054,34 @@ func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 		if ratio < 0 {
 			ratio = 0
 		}
-		u.fillRound(c, th.accent, u.r(x+16, y+h-7, (w-32)*ratio, 3), 2)
+		u.fillRound(c, th.accent, u.r(x+16, y+h-5, (w-32)*ratio, 3), 2)
 	}
 }
 
-// vpnPickerHeader 是出口地区弹窗的标题行：固定的「出口地区」标签，加两枚
-// 常驻按钮——「延迟测试」(vpnprobe) 与「刷新」(vpnrefresh)。弹窗宽度已放大
-// 到 440，两枚按钮并排各 76px、间隔 8px，与标题文字互不相交。
+// vpnPickerHeader 是出口地区弹窗的标题行：固定的「出口地区」标签、池子规模，
+// 加两枚常驻按钮——「延迟测试」(vpnprobe) 与「刷新节点」(vpnrefresh)。
+//
+// 刷新节点必须在这里：VPN Gate 的列表是活快照，用户在选中某个国家之前就得先
+// 把列表刷成当下的，否则选到的是上一次运行残留的死中继。赛风出口没有这枚按钮，
+// 它的地区列表随每次连接自动重建（refreshPsiphonRegionsFromDataStore）。
 func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 	const (
-		bw  = 76.0
-		bh  = 26.0
-		gap = 8.0
+		bh   = 26.0
+		gap  = 8.0
+		padX = 16.0
 	)
-	// 标题给右侧两枚按钮让出空间：2*bw + gap + 左右各 16 padding。
-	u.txt(c, x+16, y+(h-20)/2, w-32-2*bw-gap-8, 20, tr("出口地区"), u.f.f10b, th.text)
 	by := y + (h-bh)/2
-	probeR := u.r(x+w-16-2*bw-gap, by, bw, bh)
-	refreshR := u.r(x+w-16-bw, by, bw, bh)
 
-	// 延迟测试：busy 时置灰并显示「测试中…」，同时不再注册热区（禁用），
-	// 与刷新按钮 busy 时的处理保持一致。
+	// 右起：刷新节点（主操作，带图标）→ 延迟测试。
+	refreshW := 96.0
+	probeW := 82.0
+	refreshR := u.r(x+w-padX-refreshW, by, refreshW, bh)
+	probeR := u.r(x+w-padX-refreshW-gap-probeW, by, probeW, bh)
+
+	u.txt(c, x+padX, y+(h-20)/2, w-2*padX-refreshW-probeW-gap-10, 20,
+		tr("出口地区"), u.f.f10b, th.text)
+
+	// 延迟测试：busy 时置灰并显示「测试中…」，同时不再注册热区（禁用）。
 	plabel := tr("延迟测试")
 	pcol := th.accent
 	pbg := th.accentSoft
@@ -1813,17 +2096,23 @@ func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 		u.addSpot("vpnprobe", probeR, true)
 	}
 
-	// 刷新：保持原有样式与 busy 处理。
-	label := tr("刷新")
-	col := th.accent
-	bg := th.accentSoft
+	// 刷新节点：是主操作，用实心强调色 + 图标，和「延迟测试」区分开。
+	rlabel := tr("刷新节点")
+	rfg := th.accentText
+	rbg := th.accent
 	if u.m.vpnPoolBusy {
-		label = tr("刷新中…")
-		col = th.faint
-		bg = th.chip
+		rlabel = tr("刷新中…")
+		rfg = th.faint
+		rbg = th.chip
 	}
-	u.fillRound(c, bg, refreshR, ctrlRadius)
-	u.textC(c, label, u.f.f9, col, refreshR)
+	u.fillRound(c, rbg, refreshR, ctrlRadius)
+	// 图标 + 文字整体居中：先量出这一组的宽度，再各自定位。
+	const iSize = 14.0
+	tw := float64(u.measure(c, rlabel, u.f.f9)) / u.k
+	groupW := iSize + 5 + tw
+	gx := x + w - padX - refreshW + (refreshW-groupW)/2
+	u.icon(c, "refresh", gx, by+(bh-iSize)/2, iSize, rfg)
+	u.txt(c, gx+iSize+5, by, tw+2, bh, rlabel, u.f.f9, rfg)
 	if !u.m.vpnPoolBusy {
 		u.addSpot("vpnrefresh", refreshR, true)
 	}
@@ -1885,7 +2174,11 @@ type probeCarrier struct {
 func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 	proto := u.m.proto
 	if protoChained(proto) {
-		proto = protoAWG
+		if u.m.outerProto != "" && !protoChained(u.m.outerProto) {
+			proto = u.m.outerProto
+		} else {
+			proto = protoAWG
+		}
 	}
 	switch proto {
 	case protoWG, protoAWG, protoMASQUE, protoMASQUEH2:
@@ -1898,26 +2191,29 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 		return nil, err
 	}
 	var results []cachedEndpoint
-	// The cache key is the *scan* family, not the tunnel's ip_family. Reading it
-	// with o.ipv6 while every writer uses scanFamilyV6() meant a user who had
-	// once selected "IPv6 only" never found the cached endpoints: the probe then
-	// fell back to direct dials, where VPN Gate relays are unreachable, and a
-	// 46-node run reported 1/46 or 0/46.
 	if cs, ok := cachedScanFor(proto, scanFamilyV6()); ok {
 		results = cs.Results
 	}
-	prefer := u.m.pin
-	if st, err := loadState(); err == nil && st.Endpoint != "" && prefer == "" && st.Proto == proto {
-		prefer = st.Endpoint
+	if len(results) == 0 {
+		u.sync(func() {
+			u.addLog(tr("缓存里没有可用 WARP 端点，正在自动扫描以选出最快前置…"), false)
+		})
+		fresh, _, serr := runCachedScan(u.ctx, o)
+		if serr == nil && len(fresh) > 0 {
+			results = fresh
+		}
 	}
-	if prefer != "" {
-		if ce, ok := pickForced(results, prefer); ok {
+	if u.m.pin != "" {
+		if ce, ok := pickForced(results, u.m.pin); ok {
 			return &probeCarrier{opts: o, ce: ce, run: mustParseProto(proto)}, nil
 		}
 	}
+	if fastest, ok := pickFastestWorking(results); ok {
+		return &probeCarrier{opts: o, ce: fastest, run: mustParseProto(proto)}, nil
+	}
 	best, ok := pickBest(results)
 	if !ok {
-		return nil, fmt.Errorf("缓存里没有可用的 WARP 端点")
+		return nil, fmt.Errorf("未找到可用的 WARP 端点")
 	}
 	return &probeCarrier{opts: o, ce: best, run: mustParseProto(proto)}, nil
 }
@@ -2008,19 +2304,17 @@ func (u *natUI) runVPNProbe() {
 	u.m.vpnProbeTotal = len(nodes)
 	u.m.vpnProbeCurrent = tr("准备中")
 	u.m.vpnProbeNote = scope
-	u.addLog(trf("开始延迟测试：%s，共 %d 个节点（真实 OpenVPN 握手 + 下载）", scope, len(nodes)), false)
+	u.addLog(trf("开始延迟测试：%s，共 %d 个节点（单核并发检测）", scope, len(nodes)), false)
 	u.invalidate()
 
 	ctx, cancel := context.WithCancel(u.ctx)
 	vpnProbeCancelFn = cancel
 
-	cfg := DefaultProbeConfig() // Top 8 / 单节点 2MiB / 总 16MiB / 独立端口
+	cfg := DefaultProbeConfig()
 	cfg.Render = u.probeRenderConfig
 	cfg.Log = func(s string) {
 		u.sync(func() { u.addLog(s, false) })
 	}
-	// Live progress for the row under the button; marshalled back to the GUI
-	// thread because the probe workers run concurrently.
 	cfg.Progress = func(done, total int, current string) {
 		u.sync(func() {
 			u.m.vpnProbeDone = done
@@ -2029,41 +2323,89 @@ func (u *natUI) runVPNProbe() {
 			u.invalidate()
 		})
 	}
-	// 在 GUI 线程把候选快照成 []ProbeNode，goroutine 只读，避免并发触碰 model。
 	pnodes := make([]ProbeNode, 0, len(nodes))
 	for _, n := range nodes {
 		pnodes = append(pnodes, ProbeNode{
-			ID:     n.id(),
-			Region: strings.ToUpper(n.CountryShort),
-			// The relay's own endpoint, so the probe can drop a silent port in
-			// three seconds instead of spending the whole node budget on it.
-			Server: n.IP,
-			Port:   n.Port,
-			Proto:  n.Proto,
+			ID:      n.id(),
+			Region:  strings.ToUpper(n.CountryShort),
+			Server:  n.IP,
+			Port:    n.Port,
+			Proto:   n.Proto,
+			Profile: n.Profile,
 		})
 	}
-	// Snapshot the mode before leaving the GUI thread: settings can be edited
-	// while the probe runs, and reading u.m.set from a worker is a data race.
-	subMode := u.m.set.ConnMode == "subscription"
+	setCopy := u.m.set
+	subMode := setCopy.ConnMode == "subscription"
 	go func() {
-		// Probe through the same carrier the session will use. Dialling the
-		// relay directly is what made a 94-node list look 90% dead: most of
-		// these relays are only reachable through the tunnel.
+		var frontYAML string
+		var frontName string
+		var frontErr error
 		if subMode {
-			cfg.SkipReachCheck = true
+			fronts, snapSet, serr := u.ensureSubscriptionFrontReady(setCopy)
+			if serr != nil || len(fronts) == 0 {
+				if serr == nil {
+					serr = fmt.Errorf("订阅模式没有可用前置节点")
+				}
+				frontErr = serr
+			} else {
+				frontName = fronts[0]
+				var pb strings.Builder
+				writeProxySpecs(&pb, snapSet.CustomProxies)
+				frontYAML = pb.String()
+				modeDesc := tr("自动最快")
+				if !snapSet.SubAutoSelect {
+					modeDesc = tr("固定前置")
+				}
+				u.sync(func() {
+					u.addLog(trf("OpenVPN 延迟测试前置（%s）：%s", modeDesc, frontName), false)
+				})
+			}
 		} else if c, cerr := u.prepareProbeCarrier(); cerr == nil {
 			u.probeCarrier = c
-			cfg.SkipReachCheck = true
-			u.sync(func() {
-				u.addLog(trf("测速经 WARP 底座 %s（与真实连接同一条路径）", c.ce.Endpoint), false)
-			})
+			ro := c.opts
+			ro.confType = confTypeMihomo
+			ep := c.ce.Endpoint
+			if _, _, serr := net.SplitHostPort(ep); serr != nil {
+				ep = net.JoinHostPort(ep, strconv.Itoa(primaryWarpPorts[0]))
+			}
+			const warpFront = "WARP"
+			base, berr := mihomoProxy(ro, warpFront, ep, c.run, ro.mtu, nil)
+			if berr != nil {
+				frontErr = berr
+			} else {
+				var wb strings.Builder
+				writeYAML(&wb, base, "  ", "- ")
+				frontYAML = wb.String()
+				frontName = warpFront
+				u.sync(func() {
+					u.addLog(trf("OpenVPN 延迟测试前置（WARP 最快节点）：%s", c.ce.Endpoint), false)
+				})
+			}
 		} else {
-			u.sync(func() {
-				u.addLog(tr("未找到可用 WARP 端点，本次按直连测速："+cerr.Error()), true)
-			})
+			frontErr = cerr
 		}
+
+		if frontErr != nil {
+			u.probeCarrier = nil
+			u.sync(func() {
+				cancel()
+				vpnProbeCancelFn = nil
+				u.m.vpnProbeBusy = false
+				u.m.vpnProbeCurrent = ""
+				u.addLog(tr("OpenVPN 延迟测试启动失败：")+frontErr.Error(), true)
+				u.invalidate()
+			})
+			return
+		}
+		cfg.SkipReachCheck = true
+		cfg.BuildBatchYAML = func(batch []ProbeNode, mixedPort, apiPort int) ([]byte, string, map[string]int, error) {
+			raw, nameMap, err := buildOpenVPNBatchYAML(frontYAML, frontName, batch, mixedPort, apiPort)
+			return raw, frontName, nameMap, err
+		}
+
 		outcomes := RunOpenVPNProbe(ctx, cfg, pnodes)
 		u.probeCarrier = nil
+		var toSave []vpnGateNode
 		u.sync(func() {
 			cancel()
 			vpnProbeCancelFn = nil
@@ -2072,8 +2414,6 @@ func (u *natUI) runVPNProbe() {
 			u.m.vpnProbeCurrent = ""
 			okN, failN := 0, 0
 			for _, o := range outcomes {
-				// Publish 类型 / 延迟 / 速度 (or 失败) straight into the pool so
-				// the picker rows update immediately, not on the next reload.
 				class := ""
 				for i := range u.m.vpnNodes {
 					if u.m.vpnNodes[i].id() != o.NodeID {
@@ -2083,9 +2423,11 @@ func (u *natUI) runVPNProbe() {
 					if u.m.probeResults == nil {
 						u.m.probeResults = map[string]probeResult{}
 					}
-					if o.Err == nil && o.Bps > 0 {
+					if o.Err == nil && (o.Bps > 0 || (o.HandshakeMS > 0 && !o.HandshakeOnly)) {
 						okN++
-						rememberVPNGateSpeed(o.NodeID, o.Bps)
+						if o.Bps > 0 {
+							rememberVPNGateSpeed(o.NodeID, o.Bps)
+						}
 						u.m.probeResults[o.NodeID] = probeResult{State: "ok", MS: o.HandshakeMS, Bps: o.Bps}
 						u.m.vpnNodes[i].ProbeState = "ok"
 						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
@@ -2093,9 +2435,6 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].MeasuredBps = o.Bps
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else if o.HandshakeOnly {
-						// Linked and forwarded bytes, but the rate sample did not
-						// reach the floor. Usable: count it, keep its latency,
-						// and show "partial" rather than painting it 超时.
 						okN++
 						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
 						u.m.vpnNodes[i].ProbeState = "partial"
@@ -2104,11 +2443,6 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].MeasuredBps = 0
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else if o.BudgetSkipped() {
-						// The handshake completed, so the relay demonstrably
-						// works; only the speed sample was skipped because the
-						// shared download budget ran out. Count it as usable and
-						// show its handshake latency — painting it 超时 is what
-						// made a 99-node list report 20-30 usable.
 						okN++
 						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
 						u.m.vpnNodes[i].ProbeState = "partial"
@@ -2117,11 +2451,6 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].MeasuredBps = 0
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else if errors.Is(o.Err, context.Canceled) {
-						// The sweep was stopped (window closed, the button
-						// pressed again, mode switched). That says nothing
-						// about the relay, so it must not be painted 失败 —
-						// a half-finished sweep that marks every unvisited
-						// node dead is exactly the "测速把节点测没了" report.
 						u.m.probeResults[o.NodeID] = probeResult{State: "skip"}
 						u.m.vpnNodes[i].ProbeState = ""
 						u.m.vpnNodes[i].ProbeErr = ""
@@ -2141,21 +2470,29 @@ func (u *natUI) runVPNProbe() {
 				}
 				u.addLog(prefix+" "+o.Summary(), o.Err != nil)
 			}
+			u.m.vpnCountries = vpnGateCountries(u.m.vpnNodes)
 			u.m.vpnProbeOK = okN
 			u.m.vpnProbeFail = failN
 			u.m.vpnMeasured = true
 			if ctx.Err() == nil {
 				u.addLog(trf("延迟测试完成：成功 %d / 失败 %d（共 %d 个节点）", okN, failN, len(outcomes)), false)
+				toSave = append([]vpnGateNode(nil), u.m.vpnNodes...)
 			}
 			u.invalidate()
 		})
+		if len(toSave) > 0 {
+			saveVPNGateCache(toSave)
+		}
 	}()
 }
 
 func (u *natUI) vpnCountryPopupRow(c *walk.Canvas, x, y, w, h float64, co vpnGateCountry, cur, expanded bool) {
 	id := "vpncountry:" + co.CC
 	r := u.r(x+6, y, w-12, h)
-	if u.m.hover == id {
+	switch {
+	case cur:
+		u.fillRound(c, th.accentSoft, r, ctrlRadius)
+	case u.m.hover == id:
 		u.fillRound(c, th.cardHover, r, ctrlRadius)
 	}
 	u.flagChip(c, x+16, y+(h-18)/2, 26, 18, co.CC)
@@ -2168,8 +2505,27 @@ func (u *natUI) vpnCountryPopupRow(c *walk.Canvas, x, y, w, h float64, co vpnGat
 	if cur {
 		col = th.accent
 	}
-	u.txt(c, x+68, y+(h-20)/2, w-68-134, 20, vpnCountryName(co), u.f.f10, col)
-	u.textR(c, vpnCountrySub(co), u.f.f8, th.faint, u.r(x+w-128, y+(h-18)/2, 112, 18))
+	// A tick after the name is the whole "this country is the test scope"
+	// signal: the row stays expanded, the list stays open, and the next
+	// 延迟测试 runs against exactly these relays.
+	if cur {
+		nameW := float64(u.measure(c, vpnCountryName(co), u.f.f10)) / u.k
+		u.textL(c, "✓", u.f.f10, th.accent, u.r(x+68+nameW+6, y, 20, h))
+	}
+	// 加宽后的列：名称（自适应）· 节点数/有响应 · 最低延迟（右对齐等宽数字）。
+	const (
+		latW = 74.0
+		subW = 132.0
+	)
+	latX := x + w - 16 - latW
+	subX := latX - 10 - subW
+	u.txt(c, x+68, y+(h-20)/2, subX-8-(x+68), 20, vpnCountryName(co), u.f.f10, col)
+	u.textR(c, vpnCountrySub(co), u.f.f8, th.faint, u.r(subX, y+(h-18)/2, subW, 18))
+	if co.Responded > 0 && co.MinLatency > 0 {
+		u.textR(c, trf("%d ms", co.MinLatency), u.f.f8, th.dim, u.r(latX, y+(h-18)/2, latW, 18))
+	} else {
+		u.textR(c, tr("未测"), u.f.f8, th.faint, u.r(latX, y+(h-18)/2, latW, 18))
+	}
 	u.addSpot(id, r, true)
 }
 
@@ -2250,7 +2606,10 @@ func vpnNodeRowColumns(x, w float64) vpnRowCols {
 func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNode, cur bool) {
 	id := "pickvpnnode:" + n.id()
 	r := u.r(x+6, y, w-12, h)
-	if u.m.hover == id {
+	switch {
+	case cur:
+		u.fillRound(c, th.accentSoft, r, ctrlRadius)
+	case u.m.hover == id:
 		u.fillRound(c, th.cardHover, r, ctrlRadius)
 	}
 	u.circleFill(c, th.faint, x+20, y+h/2, 3)
@@ -2290,10 +2649,25 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 	u.addSpot(id, r, true)
 }
 
+// vpnRegionPopupRowScoped is the per-country 自动选择 row: identical paint,
+// different hit id. Clicking it selects that country for the next 延迟测试 and
+// keeps the popup open, exactly like clicking the country name.
+func (u *natUI) vpnRegionPopupRowScoped(c *walk.Canvas, x, y, w, h float64, cc, name, sub string, cur bool) {
+	u.vpnRegionPopupRowId(c, x, y, w, h, "pickvpnscope:"+cc, cc, name, sub, cur)
+}
+
 func (u *natUI) vpnRegionPopupRow(c *walk.Canvas, x, y, w, h float64, cc, name, sub string, cur bool) {
-	id := "pickvpnregion:" + cc
+	// cc == "" is the global 自动选择: picking it means "no country, no node",
+	// and it is one of the two actions that legitimately close the popup.
+	u.vpnRegionPopupRowId(c, x, y, w, h, "pickvpnregion:"+cc, cc, name, sub, cur)
+}
+
+func (u *natUI) vpnRegionPopupRowId(c *walk.Canvas, x, y, w, h float64, id, cc, name, sub string, cur bool) {
 	r := u.r(x+6, y, w-12, h)
-	if u.m.hover == id {
+	switch {
+	case cur:
+		u.fillRound(c, th.accentSoft, r, ctrlRadius)
+	case u.m.hover == id:
 		u.fillRound(c, th.cardHover, r, ctrlRadius)
 	}
 	if cc == "" {
@@ -2313,8 +2687,8 @@ func (u *natUI) vpnRegionPopupRow(c *walk.Canvas, x, y, w, h float64, cc, name, 
 			u.textC(c, "✓", u.f.f10, th.accent, u.r(x+w-46, y, 28, h))
 		}
 	} else {
-		u.txt(c, x+54, y+(h-20)/2, w-54-134, 20, name, u.f.f10, col)
-		u.textR(c, sub, u.f.f8, th.faint, u.r(x+w-128, y+(h-18)/2, 112, 18))
+		u.txt(c, x+54, y+(h-20)/2, w-54-140, 20, name, u.f.f10, col)
+		u.textR(c, sub, u.f.f8, th.faint, u.r(x+w-134, y+(h-18)/2, 118, 18))
 	}
 	u.addSpot(id, r, true)
 }
@@ -2596,14 +2970,6 @@ func lastOf(v []int64) int64 {
 	return v[len(v)-1]
 }
 
-// splitRate separates "12.4 KB/s" into the number and its unit, so the card can
-// draw the number large and the unit a size smaller (the mock's treatment).
-func splitRate(s string) (string, string) {
-	if i := strings.LastIndexByte(s, ' '); i > 0 {
-		return s[:i], s[i+1:]
-	}
-	return s, ""
-}
 
 // probeFailReason turns a probe outcome into the three words a row can show.
 // The stage is the most useful part: it tells the user whether the relay was
@@ -2633,4 +2999,74 @@ func probeFailReason(o ProbeOutcome) string {
 		return tr("下载中断")
 	}
 	return tr("失败")
+}
+
+// beginMapDrag grabs the map surface. The pan at grab time is remembered, so
+// dragging is absolute: the map follows the pointer exactly instead of
+// accumulating rounding errors per move event.
+func (u *natUI) beginMapDrag(x, y int) {
+	if u.m.mapList || u.m.mapWorld {
+		// 列表 mode has no map, and the world view is a fixed frame.
+		return
+	}
+	u.m.mapDrag = true
+	u.m.mapDragX, u.m.mapDragY = x, y
+	u.m.mapDragLon, u.m.mapDragLat = u.m.panLon, u.m.panLat
+}
+
+// dragMapTo converts a pointer delta in device pixels into degrees and moves the
+// pan. The sign is inverted on purpose: dragging right should push the world
+// right, i.e. show what is to the WEST, which is how every map behaves.
+func (u *natUI) dragMapTo(x, y int) {
+	g := u.homeLayout()
+	bodyH := g.mapH - g.mapHeadH
+	if g.w <= 0 || bodyH <= 0 || u.k <= 0 {
+		return
+	}
+	bodyY := g.mapY + g.mapHeadH
+	_ = bodyY
+	zoom := 1.8
+	switch u.m.mapZoom {
+	case 1:
+		zoom = 2.6
+	case 2:
+		zoom = 3.6
+	}
+	lonSpan := 360.0 / zoom
+	latSpan := 142.0 / zoom
+	// Degrees per device pixel.
+	dPerPxX := lonSpan / (g.w * u.k)
+	dPerPxY := latSpan / (bodyH * u.k)
+	dx := float64(x - u.m.mapDragX)
+	dy := float64(y - u.m.mapDragY)
+	u.m.panLon = u.m.mapDragLon - dx*dPerPxX
+	u.m.panLat = u.m.mapDragLat + dy*dPerPxY
+	// Clamp so the map cannot be dragged into empty space beyond the projection.
+	u.clampMapPan(lonSpan, latSpan)
+	u.invalidate()
+}
+
+// clampMapPan keeps the focus point (plus the user's pan) inside the
+// projection, so a drag can never show a frame with no land in it.
+func (u *natUI) clampMapPan(lonSpan, latSpan float64) {
+	flon, flat := u.mapFocus()
+	lon := flon + u.m.panLon
+	lat := flat + u.m.panLat
+	// Half a span of slack: the focus sits in the middle, so the window's edges
+	// reach the projection's bounds at exactly this offset.
+	maxLon := 180 - lonSpan/2
+	maxLat := 84 - latSpan/2
+	minLat := -58 + latSpan/2
+	if lon > maxLon {
+		u.m.panLon = maxLon - flon
+	}
+	if lon < -maxLon {
+		u.m.panLon = -maxLon - flon
+	}
+	if lat > maxLat {
+		u.m.panLat = maxLat - flat
+	}
+	if lat < minLat {
+		u.m.panLat = minLat - flat
+	}
 }
